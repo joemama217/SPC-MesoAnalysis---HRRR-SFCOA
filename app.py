@@ -129,7 +129,8 @@ def _shared_state():
     """Process-wide state that survives Streamlit reruns (module globals do not)."""
     return {'lock': threading.Lock(), 'file_locks': {}, 'prefetched': set(),
             'compute_lock': threading.Lock(),
-            'render_slots': threading.BoundedSemaphore(MAX_CONCURRENT_RENDERS)}
+            'render_slots': threading.BoundedSemaphore(MAX_CONCURRENT_RENDERS),
+            'user_renders': 0}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -812,6 +813,7 @@ def download_hrrr_forecast(hour_offset):
                 with ThreadPoolExecutor(max_workers=FC_DECODE_THREADS) as pool:
                     futs = {pool.submit(_fetch_group, session, url, g): kind for kind, url, g in groups[1:]}
                     for fut in as_completed(futs):
+                        _yield_to_users()
                         _handle(futs[fut], fut.result())
                 for n, got in ok3.items():
                     if not got.all():
@@ -2331,6 +2333,20 @@ PARAMETERS['2-hr Surface Pressure Change (mb)'] = {
     'mslp_levels': np.arange(900, 1080, 4), 'barb_color': SPC_BARB,
 }
 
+PARAMETERS['Hodographs'] = {
+    'title': 'Hodographs (kt), Effective Inflow Layer (fill) & Bunkers Storm Motion',
+    'plot_type': 'hodograph',
+    'hodo_spacing_km_region': 140.0,   # distance between hodographs on Region views
+    'hodo_spacing_km_wfo': 50.0,       # ... and on WFO views
+    'hodo_avg_pts_region': 3,          # winds averaged over a (2n+1)^2 box of 3-km points (~21 km)
+    'hodo_avg_pts_wfo': 2,             # (~15 km)
+    'hodo_min_sbcape': 100.0,          # J/kg: only plot where SBCAPE is at least this
+    'hodo_ring_kt': 40.0,              # dashed ring speed
+    'hodo_top_m': 9000.0,
+    # (top of layer m, color): SPC-style layer colors
+    'hodo_layers': [(1000, '#d02fd0'), (3000, '#e00000'), (6000, '#00a800'), (9000, '#e0b800')],
+}
+
 SPC_CATEGORIES = {
     'Surface': [
         'Surface Temp, Dewpoint, and PMSL',
@@ -2375,6 +2391,7 @@ SPC_CATEGORIES = {
         'Surface - 2km SR Winds',
         '4 - 6km SR Winds',
         '9 - 11km SR Winds',
+        'Hodographs',
     ],
     'Composite Indices': [
         'Supercell Composite (Right-Moving)',
@@ -2438,6 +2455,21 @@ def _mixr_is_g_per_kg(ds_main, z_dim):
     return float(np.nanmedian(ds_main['mixr'].isel({z_dim: bottom}).values)) > 0.1
 
 
+def _is_background_thread():
+    return threading.current_thread().name.startswith('prefetch')
+
+
+def _yield_to_users(max_wait_s=120.0):
+    """Background threads pause here while a user's map is being drawn. Python runs one thread's
+    Python code at a time, so a busy background thread slows user maps even at low CPU priority."""
+    if not _is_background_thread():
+        return
+    state, waited = _shared_state(), 0.0
+    while state.get('user_renders', 0) > 0 and waited < max_wait_s:
+        time.sleep(0.25)
+        waited += 0.25
+
+
 def _in_strips(func, ds_main, z_dim, max_points=STRIP_MAX_POINTS):
     y_dim, x_dim = ds_main['tmpk_2m'].dims[-2:]
     ny, nx = ds_main.sizes[y_dim], ds_main.sizes[x_dim]
@@ -2447,11 +2479,17 @@ def _in_strips(func, ds_main, z_dim, max_points=STRIP_MAX_POINTS):
         # Every strip gets kg/kg, so all strips are handled the same way
         return ds_part.assign(mixr=ds_part['mixr'] * 0.001) if g_per_kg else ds_part
 
-    with _shared_state()['compute_lock']:
-        if ny * nx <= max_points:
+    lock = _shared_state()['compute_lock']
+    if ny * nx <= max_points:
+        _yield_to_users()
+        with lock:
             return func(_prep(ds_main), z_dim)
-        step = max(1, max_points // nx)
-        parts = [func(_prep(ds_main.isel({y_dim: slice(r, r + step)})), z_dim) for r in range(0, ny, step)]
+    step = max(1, max_points // nx)
+    parts = []
+    for r in range(0, ny, step):
+        _yield_to_users()        # background work steps aside between strips while someone's map draws
+        with lock:               # one strip at a time (memory), so a user's map can get in between strips
+            parts.append(func(_prep(ds_main.isel({y_dim: slice(r, r + step)})), z_dim))
     if isinstance(parts[0], tuple):
         return tuple(np.concatenate([p[k] for p in parts], axis=0) for k in range(len(parts[0])))
     return np.concatenate(parts, axis=0)
@@ -2994,6 +3032,9 @@ def get_parameter_data(ds_main, param_key):
     else:
         z_dim = 'pressure'
 
+    if cfg.get('plot_type') == 'hodograph':
+        return None, None, {}    # drawn directly from the sounding columns (see _draw_hodographs)
+
     if cfg.get('plot_type') == 'level_diag':
         grad = _earth_gradient_fn(ds_main.longitude.values, ds_main.latitude.values)
         extra_fields = {}
@@ -3481,6 +3522,158 @@ def _draw_sfc_barbs(ax, cfg, ds_active, _crop, lons_c, lats_c, skip_barb, barb_l
 # --- CACHED FAST PNG RENDERER (Native Lambert Conformal Grid + Spatial Crop) ---
 # SPEEDUP: no ttl. The file path is already part of the cache key, so a new NOMADS cycle gets
 # new maps automatically; the old ttl=300 threw away every finished map every 5 minutes.
+def _draw_hodographs(ax, ds, wfo, cfg, lons, lats, x_proj, y_proj):
+    """Grid of hodographs over the view: 0-9 km winds colored by layer, effective inflow layer shaded,
+    Bunkers right/left movers and 0-6 km mean wind. Only where SBCAPE >= hodo_min_sbcape."""
+    import warnings
+    from matplotlib.collections import LineCollection, PolyCollection
+    from matplotlib.patches import Circle
+    from matplotlib.lines import Line2D
+    region = is_region(wfo)
+    spacing_km = cfg['hodo_spacing_km_region'] if region else cfg['hodo_spacing_km_wfo']
+    k = cfg['hodo_avg_pts_region'] if region else cfg['hodo_avg_pts_wfo']
+    step = max(2, int(round(spacing_km / HRRR_DX_KM)))
+    lon_min, lon_max, lat_min, lat_max = WFO_DOMAINS[wfo]
+    inset = 0.45 * spacing_km / 111.0
+    ny, nx = lats.shape
+    RR, CC = np.meshgrid(np.arange(step // 2, ny, step), np.arange(step // 2, nx, step), indexing='ij')
+    RR, CC = RR.ravel(), CC.ravel()
+    plat, plon = lats[RR, CC], lons[RR, CC]
+    keep = ((plon > lon_min + inset) & (plon < lon_max - inset) & (plat > lat_min + inset) & (plat < lat_max - inset)
+            & (RR >= k) & (RR < ny - k) & (CC >= k) & (CC < nx - k))
+    RR, CC = RR[keep], CC[keep]
+
+    y_dim, x_dim = ds['tmpk_2m'].dims[-2:]
+    z_dim = 'isobaric' if 'isobaric' in ds.dims else ('isobaricInhPa' if 'isobaricInhPa' in ds.dims else 'pressure')
+    offs = np.arange(-k, k + 1)
+    dR, dC = np.meshgrid(offs, offs, indexing='ij')
+    nn = dR.size
+
+    def gather(name, rows, cols):
+        """Box-average of a 2D or 3D field around each point. 2D -> (npts,), 3D -> (nz, npts)."""
+        if name not in ds:
+            return None
+        R = (rows[:, None] + dR.ravel()[None, :]).ravel()
+        C = (cols[:, None] + dC.ravel()[None, :]).ravel()
+        da = ds[name].isel({y_dim: xr.DataArray(R, dims='pt'), x_dim: xr.DataArray(C, dims='pt')})
+        if z_dim in da.dims:
+            da = da.transpose(z_dim, 'pt')
+        v = np.asarray(da.values, dtype=np.float64)
+        v = v.reshape(v.shape[:-1] + (rows.size, nn))
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            return np.nanmean(v, axis=-1)
+
+    msg = None
+    if RR.size:
+        sbcape = gather('sb_cape', RR, CC)
+        ok = np.nan_to_num(sbcape) >= cfg['hodo_min_sbcape']
+        RR, CC = RR[ok], CC[ok]
+    if RR.size == 0:
+        msg = f"No hodographs: SBCAPE is below {cfg['hodo_min_sbcape']:.0f} J/kg everywhere in this view"
+    if msg:
+        ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha='center', va='center', fontsize=12, zorder=10,
+                bbox=dict(facecolor='white', alpha=0.9, edgecolor='#888', boxstyle='round,pad=0.6'))
+        return
+
+    # sounding columns at each hodograph point
+    p_1d = ds[z_dim].values.astype(np.float64)
+    p_1d = p_1d / 100.0 if p_1d.max() > 2000 else p_1d
+    U, V, Z, T = (gather(n, RR, CC) for n in ('uwin', 'vwin', 'hght', 'tmpk'))
+    q = gather('mixr', RR, CC)
+    if q is None:
+        q = np.zeros_like(T)
+    elif _mixr_is_g_per_kg(ds, z_dim):
+        q = q / 1000.0
+    g2 = {n: gather(n, RR, CC) for n in ('uwin_10m', 'vwin_10m', 'hght_sfc', 'pres_sfc', 'tmpk_2m', 'dwpk_2m',
+                                          'supercell_right_mover_u', 'supercell_right_mover_v',
+                                          'supercell_left_mover_u', 'supercell_left_mover_v',
+                                          'mu_cape', 'mu_cinh', 'eil_bottom_hght_agl', 'eil_top_hght_agl')}
+    psfc = g2['pres_sfc'] / 100.0 if np.nanmax(g2['pres_sfc']) > 2000 else g2['pres_sfc']
+    zsfc = g2['hght_sfc'] if g2['hght_sfc'] is not None else np.zeros(RR.size)
+    td2 = np.minimum(g2['dwpk_2m'], g2['tmpk_2m'])
+    q2 = _EPS * _es_hpa(td2) / np.maximum(psfc - _es_hpa(td2), 1.0)
+    col = _Column(p_1d, T, q, Z, U, V, psfc, g2['tmpk_2m'], q2, zsfc, g2['uwin_10m'], g2['vwin_10m'])
+    heights = np.arange(0.0, cfg['hodo_top_m'] + 1.0, 250.0)
+    uh, vh = map(np.array, zip(*[col.wind_at(h) for h in heights]))          # (nh, npts) m/s
+    m6 = heights <= 6000.0
+    mean_u, mean_v = uh[m6].mean(axis=0), vh[m6].mean(axis=0)
+    rmu, rmv = g2['supercell_right_mover_u'], g2['supercell_right_mover_v']
+    if g2['supercell_left_mover_u'] is not None:
+        lmu, lmv = g2['supercell_left_mover_u'], g2['supercell_left_mover_v']
+    else:
+        lmu, lmv = 2 * mean_u - rmu, 2 * mean_v - rmv
+    # effective inflow layer: from the file when it has both ends, otherwise computed for these columns
+    if g2['eil_bottom_hght_agl'] is not None and g2['eil_top_hght_agl'] is not None:
+        eb, et = g2['eil_bottom_hght_agl'], g2['eil_top_hght_agl']
+    elif g2['mu_cape'] is not None and g2['mu_cinh'] is not None:
+        eff = fc_derived_core(p_1d, T, q, Z, U, V, psfc, g2['tmpk_2m'], td2, zsfc, g2['uwin_10m'], g2['vwin_10m'],
+                              rmu, rmv, g2['mu_cape'], -np.abs(g2['mu_cinh']), parts='eff', left_mover=(lmu, lmv))
+        eb, et = eff['eil_bottom_hght_agl'], eff['eil_top_hght_agl']
+    else:
+        eb = et = np.full(RR.size, np.nan)
+
+    # map placement: rotate earth-relative winds so north points to local map north
+    x0, y0 = x_proj[RR, CC], y_proj[RR, CC]
+    lon0, lat0 = lons[RR, CC], lats[RR, CC]
+    north = PROJECTION.transform_points(ccrs.PlateCarree(), lon0, lat0 + 0.05)
+    ang = np.arctan2(north[:, 0] - x0, north[:, 1] - y0)          # clockwise from map +y
+    ca, sa = np.cos(ang), np.sin(ang)
+    ring_r = 0.40 * spacing_km * 1000.0                              # map meters
+    s = ring_r / cfg['hodo_ring_kt']                                 # map meters per kt
+    KT = 1.94384
+
+    def to_map(u_ms, v_ms):
+        uk, vk = u_ms * KT, v_ms * KT
+        return x0 + s * (uk * ca + vk * sa), y0 + s * (-uk * sa + vk * ca)
+
+    hx, hy = to_map(uh, vh)                                          # (nh, npts)
+    lw = 1.25 if region else 1.6
+    # dashed rings and center crosses
+    for i in range(RR.size):
+        ax.add_patch(Circle((x0[i], y0[i]), ring_r, fill=False, ls=(0, (3, 3)), lw=0.5, ec='#8c8c8c', zorder=2.6))
+    cross = [[(x0[i] - 0.12 * ring_r, y0[i]), (x0[i] + 0.12 * ring_r, y0[i])] for i in range(RR.size)] + \
+            [[(x0[i], y0[i] - 0.12 * ring_r), (x0[i], y0[i] + 0.12 * ring_r)] for i in range(RR.size)]
+    ax.add_collection(LineCollection(cross, colors='#8c8c8c', linewidths=0.5, zorder=2.6))
+    # effective inflow layer: area swept between the right-mover and the hodograph through the layer
+    rx, ry = to_map(rmu, rmv)
+    polys = []
+    has_eil = np.isfinite(eb) & np.isfinite(et) & (et > eb)
+    bx, by = to_map(*col.wind_at(np.where(has_eil, eb, 0.0)))
+    tx, ty = to_map(*col.wind_at(np.where(has_eil, et, 0.0)))
+    for i in np.nonzero(has_eil)[0]:
+        sel = (heights > eb[i]) & (heights < et[i])
+        polys.append([(rx[i], ry[i]), (bx[i], by[i])] + list(zip(hx[sel, i], hy[sel, i])) + [(tx[i], ty[i])])
+    if polys:
+        ax.add_collection(PolyCollection(polys, facecolors='#7ec8f0', edgecolors='none', alpha=0.75, zorder=2.8))
+    # hodograph lines colored by layer
+    segs, cols = [], []
+    for j in range(len(heights) - 1):
+        color = next(c for top, c in cfg['hodo_layers'] if heights[j] < top)
+        for i in range(RR.size):
+            if np.isfinite(hx[j, i]) and np.isfinite(hx[j + 1, i]):
+                segs.append([(hx[j, i], hy[j, i]), (hx[j + 1, i], hy[j + 1, i])])
+                cols.append(color)
+    ax.add_collection(LineCollection(segs, colors=cols, linewidths=lw, capstyle='round', zorder=3.2))
+    # storm motions
+    lx, ly = to_map(lmu, lmv)
+    mx, my = to_map(mean_u, mean_v)
+    ms = 3.2 if region else 4.2
+    ax.plot(rx, ry, 'o', color='#e00000', ms=ms, mec='white', mew=0.4, zorder=3.4, linestyle='none')
+    ax.plot(lx, ly, 'o', color='#1e5ae6', ms=ms, mec='white', mew=0.4, zorder=3.4, linestyle='none')
+    ax.plot(mx, my, 's', mfc='none', mec='#6b2a00', ms=ms * 0.9, mew=0.9, zorder=3.4, linestyle='none')
+    handles = [Line2D([], [], color=c, lw=2, label=f"{lo/1000:.0f}-{top/1000:.0f} km")
+               for (lo, (top, c)) in zip([0] + [t for t, _ in cfg['hodo_layers'][:-1]], cfg['hodo_layers'])]
+    handles += [Line2D([], [], marker='o', color='#e00000', ls='none', label='Bunkers RM'),
+                Line2D([], [], marker='o', color='#1e5ae6', ls='none', label='Bunkers LM'),
+                Line2D([], [], marker='s', mfc='none', mec='#6b2a00', ls='none', label='0-6 km mean wind'),
+                Line2D([], [], color='#7ec8f0', lw=6, alpha=0.75, label='Effective inflow layer')]
+    ax.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, -0.015), ncol=4, fontsize=7,
+              frameon=False, handlelength=1.6, columnspacing=1.2, title_fontsize=7,
+              title=(f"Dashed ring = {cfg['hodo_ring_kt']:.0f} kt  |  plotted where SBCAPE ≥ {cfg['hodo_min_sbcape']:.0f} J/kg  |  "
+                     f"winds averaged over ~{(2 * k + 1) * HRRR_DX_KM:.0f} km"))
+
+
 def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
     from matplotlib.colors import LinearSegmentedColormap
 
@@ -4119,6 +4312,14 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
                  length=barb_len, color=cfg.get('barb_color', SPC_BARB), linewidth=0.6,
                  transform=ccrs.PlateCarree(), zorder=3)
 
+    elif cfg['plot_type'] == 'hodograph':
+        if wfo == 'Full CONUS':
+            ax.text(0.5, 0.5, "Hodographs are only available in Regional and CWA views",
+                    transform=ax.transAxes, ha='center', va='center', fontsize=15, fontweight='bold', color='#333',
+                    bbox=dict(facecolor='white', alpha=0.9, edgecolor='#888', boxstyle='round,pad=0.7'), zorder=10)
+        else:
+            _draw_hodographs(ax, ds_active, wfo, cfg, lons, lats, x_proj, y_proj)
+
     elif cfg['plot_type'] == 'cape_cin':
         cape, cin = data
         sigma_val = cfg.get('smoothing', 0)
@@ -4191,11 +4392,21 @@ def _release_freed_memory():   # [STREAMLIT-LIMIT] memory (harmless to keep anyw
 
 @st.cache_data(max_entries=64, show_spinner=False)   # [STREAMLIT-LIMIT] memory: 64 maps; raise on a big host
 def render_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
-    with _shared_state()['render_slots']:
-        try:
-            return _draw_map_png(file_path, parameter, wfo, show_cwa)
-        finally:
-            _release_freed_memory()
+    state = _shared_state()
+    user = not _is_background_thread()
+    if user:                       # tells background work to pause until this map is done
+        with state['lock']:
+            state['user_renders'] += 1
+    try:
+        with state['render_slots']:
+            try:
+                return _draw_map_png(file_path, parameter, wfo, show_cwa)
+            finally:
+                _release_freed_memory()
+    finally:
+        if user:
+            with state['lock']:
+                state['user_renders'] -= 1
 
 
 # --- LIVE GREEN STATUS BANNER ---
