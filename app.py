@@ -1511,7 +1511,13 @@ for _n in ('850mb Wind Speed (kt)', '500mb Wind Speed (kt)', '300mb Wind Speed (
 # --- Readability round 3: thinner contours, smaller / sparser CONUS barbs ---
 for _n in ('500mb Wind Speed (kt)', '300mb Wind Speed (kt)'):
     _spc_set(_n, conus_barb_thin=1.5)                     # ~1/3 fewer barbs each way on Full CONUS
-_spc_set('300mb Wind Speed (kt)', div_linewidth=0.9, div_smoothing=12)  # 12 grid pts x 3 km = ~36 km (was 6 / ~18 km)
+_spc_set('300mb Wind Speed (kt)', div_linewidth=0.9, div_smoothing=12)
+# Nov 29: whole Wind Shear bundle on one smoothing system: ~9 km WFO, ~24 km CONUS (halfway on regions)
+for _n in ('Effective Bulk Shear (kt)', 'Surface - 1km Shear (kt)', 'Surface - 3km Shear (kt)',
+           'Surface - 6km Shear (kt)', 'Surface - 8km Shear (kt)', 'Effective SRH & Inflow Base',
+           'Sfc-500m SRH & Inflow Base', 'Sfc-1km SRH & Inflow Base', 'Sfc-3km SRH',
+           'Surface - 2km SR Winds', '4 - 6km SR Winds', '9 - 11km SR Winds'):
+    _spc_set(_n, smooth_sigma_km=9.0, smooth_sigma_km_conus=24.0)  # 12 grid pts x 3 km = ~36 km (was 6 / ~18 km)
 # Nov 29: smooth winds (barbs + isotachs) on the 850/500/300mb maps
 for _n in ('850mb Wind Speed (kt)', '500mb Wind Speed (kt)', '300mb Wind Speed (kt)'):
     _spc_set(_n, wind_smooth_km=9.0, wind_smooth_km_conus=24.0)
@@ -2944,18 +2950,14 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
         ax.clabel(cs, inline=True, fmt=cfg.get('label_fmt', '%g'), fontsize=CONTOUR_LABEL_SIZE)
 
     elif cfg['plot_type'] == 'shear':
+        # Nov 29: always smoothed (km-based, by view); barbs use the same smoothed winds.
+        # Effective-layer maps: no effective layer counts as 0, so values taper to 0 at the layer's edge.
+        sig = _sigma_pts(cfg, wfo)
         mag_kt = _crop(data)
-        u_kt, v_kt = _crop(wind_data[0]), _crop(wind_data[1])
-        sigma_val = cfg.get('smoothing', 0)
-        if sigma_val > 0:
-            nan_mask = np.isnan(mag_kt)
-            if np.any(nan_mask):
-                if 'Effective' in parameter:
-                    mag_kt = ndimage.gaussian_filter(np.where(nan_mask, 0.0, mag_kt), sigma=sigma_val)
-                else:
-                    mag_kt = ndimage.gaussian_filter(np.where(nan_mask, 0.0, mag_kt), sigma=sigma_val) / np.maximum(
-                        ndimage.gaussian_filter(np.where(nan_mask, 0.0, 1.0), sigma=sigma_val), 1e-8)
-                    mag_kt[nan_mask] = np.nan
+        if 'Effective' in parameter:
+            mag_kt = np.nan_to_num(mag_kt, nan=0.0)
+        mag_kt = _smooth(mag_kt, sig)
+        u_kt, v_kt = _smooth(_crop(wind_data[0]), sig), _smooth(_crop(wind_data[1]), sig)
         cs = ax.contour(x_sub, y_sub, mag_kt[::skip_fill, ::skip_fill], levels=cfg['levels'],
                         colors=cfg['colors'], linestyles=cfg.get('linestyles', 'solid'),
                         linewidths=cfg.get('linewidths', 1.4), zorder=2)
@@ -2967,19 +2969,13 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
     elif cfg['plot_type'] == 'esrh_composite':
         srh, eil_base = data
         u_kt, v_kt = _crop(wind_data[0]), _crop(wind_data[1])
+        # Nov 29: same km-based smoothing as the shear maps; barbs smoothed too
+        sig = _sigma_pts(cfg, wfo)
         srh_vals = _crop(srh)
-        sigma_val = cfg.get('smoothing', 0)
-        if sigma_val > 0:
-            nan_mask = np.isnan(srh_vals)
-            if np.any(nan_mask):
-                if 'Effective' in parameter:
-                    srh_vals = ndimage.gaussian_filter(np.where(nan_mask, 0.0, srh_vals), sigma=sigma_val)
-                else:
-                    srh_vals = ndimage.gaussian_filter(np.where(nan_mask, 0.0, srh_vals), sigma=sigma_val) / np.maximum(
-                        ndimage.gaussian_filter(np.where(nan_mask, 0.0, 1.0), sigma=sigma_val), 1e-8)
-                    srh_vals[nan_mask] = np.nan
-            else:
-                srh_vals = ndimage.gaussian_filter(srh_vals, sigma=sigma_val)
+        if 'Effective' in parameter:
+            srh_vals = np.nan_to_num(srh_vals, nan=0.0)
+        srh_vals = _smooth(srh_vals, sig)
+        u_kt, v_kt = _smooth(u_kt, sig), _smooth(v_kt, sig)
 
         if cfg.get('plot_eil', True) and eil_base is not None:
             eil_vals = _crop(eil_base)
