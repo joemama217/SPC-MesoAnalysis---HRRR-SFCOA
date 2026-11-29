@@ -96,7 +96,22 @@ OCEAN_COLOR = 'white'          # SPC leaves water white
 # every offset, each file is downloaded exactly once, and older hours are prefetched in the
 # background so the slider is ready before you touch it.
 NOMADS_BASE = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/spc_post/prod"
-MAX_PAST_HOURS = 3
+MAX_PAST_HOURS = 3   # [STREAMLIT-LIMIT] was 6; fewer files on disk and in memory
+
+# --- [STREAMLIT-LIMIT] Community Cloud workarounds for the HRRR forecast builder (see HOSTING_NOTES.md) ---
+# Sustained CPU use gets the app throttled, so background work is kept slow and polite.
+FC_PREBUILD_EFF_CONUS = False   # True on a real host: pre-compute CONUS effective-layer fields each run
+FC_DECODE_THREADS = 3           # 6-8 on a real host
+FC_PREBUILD_PAUSE_S = 45        # pause between background builds; 0 on a real host
+BACKGROUND_NICE = 19            # background threads at lowest CPU priority, so user maps go first
+
+
+def _lower_thread_priority():
+    """Linux: lower this thread's CPU priority (threads it starts inherit it)."""
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), BACKGROUND_NICE)
+    except Exception:
+        pass
 
 
 def _nomads_session():
@@ -172,7 +187,7 @@ def fetch_run_file(date_str, fname):
         # Keep the newest 7 runs on disk: latest + 3 past hours, plus 2 more so the 2-hr pressure
         # change can be drawn for the oldest slider hour
         cached = sorted(glob.glob("*_spc_post.t*z.sfcoa_hrrr.*.nc"), key=os.path.getmtime, reverse=True)
-        for old_f in cached[7:]:
+        for old_f in cached[7:]:   # [STREAMLIT-LIMIT] disk: keep 7 SFCOA files
             try:
                 os.remove(old_f)
             except OSError:
@@ -794,7 +809,7 @@ def download_hrrr_forecast(hour_offset):
 
                 _handle(groups[0][0], first)
                 del first
-                with ThreadPoolExecutor(max_workers=6) as pool:
+                with ThreadPoolExecutor(max_workers=FC_DECODE_THREADS) as pool:
                     futs = {pool.submit(_fetch_group, session, url, g): kind for kind, url, g in groups[1:]}
                     for fut in as_completed(futs):
                         _handle(futs[fut], fut.result())
@@ -826,7 +841,7 @@ def download_hrrr_forecast(hour_offset):
     return local_path, label
 
 
-def _cleanup_forecast_files(keep=4):
+def _cleanup_forecast_files(keep=4):   # [STREAMLIT-LIMIT] disk: keep 4 forecast files
     bases = sorted([fp for fp in glob.glob("hrrrfc*.nc") if not fp.endswith('_eff.nc')],
                    key=os.path.getmtime, reverse=True)
     for fp in bases[keep:]:
@@ -922,12 +937,17 @@ def start_forecast_prebuild():
         done.add(key)
 
     def _worker():
+        _lower_thread_priority()
         paths = []
-        for off in range(1, MAX_FWD_HOURS + 1):
+        for i, off in enumerate(range(1, MAX_FWD_HOURS + 1)):
+            if i and FC_PREBUILD_PAUSE_S:
+                time.sleep(FC_PREBUILD_PAUSE_S)   # [STREAMLIT-LIMIT] spread the CPU load out
             try:
                 paths.append(download_hrrr_forecast(off)[0])
             except Exception as e:
                 print(f"[hrrr] prebuild +{off}h failed: {e}", flush=True)
+        if not FC_PREBUILD_EFF_CONUS:   # [STREAMLIT-LIMIT] effective layer is computed on demand instead
+            return
         for pth in paths:
             try:
                 build_fc_eff_file(pth)
@@ -951,10 +971,11 @@ def start_background_prefetch(parameter, wfo, show_cwa=True):
         state['prefetched'].add(job_key)
 
     def _worker():
+        _lower_thread_priority()
         for date_str, fname, _, _ in runs[1:MAX_PAST_HOURS + 1]:
             try:
                 path = fetch_run_file(date_str, fname)
-                # MEMORY: pre-draw only sector views; a Full CONUS map is drawn when someone asks for it
+                # [STREAMLIT-LIMIT] memory: pre-draw only sector views; a Full CONUS map is drawn when someone asks
                 if wfo != 'Full CONUS':
                     render_map_png(path, parameter, wfo, show_cwa)  # warms the shared map cache
             except Exception:
@@ -1144,7 +1165,7 @@ def _projected_grid_store():
 
 # SPEEDUP: room for the latest run + 6 past hours (was 4, so moving the slider evicted files and
 # re-opened them), and the HRRR grid is projected once and reused for every file instead of per file.
-@st.cache_resource(max_entries=4, show_spinner=False)
+@st.cache_resource(max_entries=4, show_spinner=False)   # [STREAMLIT-LIMIT] memory: open files
 def get_cached_dataset_and_grid(file_path):
     """Opens the NetCDF once and pre-projects (lon, lat) -> native Lambert Conformal (x, y) meters."""
     # MEMORY: cache=False stops xarray from keeping every full-CONUS variable it has read in RAM
@@ -2402,7 +2423,7 @@ SPC_CATEGORIES = {
 # the whole 3D column (~37 levels x 1.9M points, float64) plus temporaries at once: several GB.
 # Each works column-by-column, so running them on strips of rows gives identical results with a
 # peak of a few hundred MB. Only one heavy calculation runs at a time.
-STRIP_MAX_POINTS = 60_000
+STRIP_MAX_POINTS = 60_000   # [STREAMLIT-LIMIT] memory: 3D calcs in strips; larger (or whole grid) on a big host
 
 
 def _mixr_is_g_per_kg(ds_main, z_dim):
@@ -4154,10 +4175,10 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
 
 # MEMORY: only MAX_CONCURRENT_RENDERS new maps are drawn at once; other requests wait their turn
 # instead of piling up in memory. Maps already drawn come straight from the cache and never wait.
-MAX_CONCURRENT_RENDERS = 1
+MAX_CONCURRENT_RENDERS = 1   # [STREAMLIT-LIMIT] memory: 3-4 on a host with 16 GB
 
 
-def _release_freed_memory():
+def _release_freed_memory():   # [STREAMLIT-LIMIT] memory (harmless to keep anywhere)
     """Return freed memory to the operating system. Python and NumPy keep freed blocks by default,
     so memory use only ratchets upward after each big map, and the host counts that against the limit."""
     try:
@@ -4168,7 +4189,7 @@ def _release_freed_memory():
         pass
 
 
-@st.cache_data(max_entries=64, show_spinner=False)
+@st.cache_data(max_entries=64, show_spinner=False)   # [STREAMLIT-LIMIT] memory: 64 maps; raise on a big host
 def render_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
     with _shared_state()['render_slots']:
         try:
