@@ -4257,13 +4257,9 @@ with col3:
     def _zoom_out(target):
         st.session_state['spc_wfo_sel'] = target
 
-    t_col, z_col = st.columns([1, 1])
-    with t_col:
-        show_cwa = st.toggle("Show CWA boundaries", value=True, key="spc_show_cwa")
-    with z_col:
-        if _zoom_target:
-            st.button("Zoom out to region", on_click=_zoom_out, args=(_zoom_target,),
-                      help=_zoom_target.replace('Region: ', ''), width='stretch')
+    if _zoom_target:
+        st.button("Zoom out to region", on_click=_zoom_out, args=(_zoom_target,),
+                  help=_zoom_target.replace('Region: ', ''), width='stretch')
 
 
 def _offset_label(off):
@@ -4278,22 +4274,115 @@ def _offset_label(off):
         return "Latest" if off == 0 else f"{off:+d}h"
 
 
-s_col1, s_col2 = st.columns([3.2, 0.8])
+s_col1, s_col2, s_col3, s_col4 = st.columns([2.5, 0.65, 0.8, 0.8], vertical_alignment="bottom")
 with s_col1:
-    # Past hours: SFCOA analyses. +1..+3h: raw HRRR forecast (pilot, selected maps only).
+    # Past hours: SFCOA analyses. +1..+3h: raw HRRR forecast.
     hour_offset = st.select_slider(
         "Analysis time",
         options=list(range(-MAX_PAST_HOURS, MAX_FWD_HOURS + 1)),
         value=0,
         format_func=_offset_label,
         key="spc_hour_slider",
-        help="Previous hourly SFCOA-HRRR analyses. Older hours load in the background after the latest map appears."
+        help="Past hours: SFCOA-HRRR analyses. +1 to +3h: raw HRRR forecast (built in the background)."
     )
 with s_col2:
-    st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+    open_gif = st.button("🎞️ Create GIF", type="primary", width='stretch')
+with s_col3:
     if st.button("🔄 Check NOMADS Now", width='stretch'):
         list_available_runs.clear()
         st.rerun()
+with s_col4:
+    show_cwa = st.toggle("Show CWA boundaries", value=False, key="spc_show_cwa")
+
+
+# --- GIF MAKER ---
+GIF_SIZES = {'Full size': 1.0, '75%': 0.75, '50% (small, for chat)': 0.5}
+
+
+def build_gif(png_list, frame_ms, last_pause_ms, scale=1.0):
+    """Stitch map PNGs into a looping GIF. One shared 256-color palette for all frames (no flicker),
+    no dithering (keeps hatching and contours clean), every frame the same size (no jitter)."""
+    from PIL import Image
+    frames = [Image.open(io.BytesIO(b)).convert('RGB') for b in png_list]
+    W, H = frames[0].size
+    same = []
+    for im in frames:
+        if im.size != (W, H):   # pad or trim to the first frame's size, centered
+            canvas = Image.new('RGB', (W, H), 'white')
+            canvas.paste(im, ((W - im.width) // 2, (H - im.height) // 2))
+            im = canvas
+        if scale != 1.0:
+            im = im.resize((max(1, int(W * scale)), max(1, int(H * scale))), Image.LANCZOS)
+        same.append(im)
+    w, h = same[0].size
+    # palette from a strip of every frame, so colors that only show up in later hours are included
+    strip = Image.new('RGB', (w // 2, (h // 2) * len(same)))
+    for i, im in enumerate(same):
+        strip.paste(im.resize((w // 2, h // 2)), (0, i * (h // 2)))
+    pal = strip.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    q = [im.quantize(palette=pal, dither=Image.Dither.NONE) for im in same]
+    durations = [int(frame_ms)] * (len(q) - 1) + [int(frame_ms + last_pause_ms)]
+    buf = io.BytesIO()
+    q[0].save(buf, format='GIF', save_all=True, append_images=q[1:], duration=durations, loop=0, disposal=1)
+    return buf.getvalue()
+
+
+_dialog = getattr(st, 'dialog', None) or getattr(st, 'experimental_dialog', None)
+
+
+def _gif_dialog_body(param, wfo, cwa):
+    st.markdown(f"**{param}**  \n{wfo}")
+    opts = list(range(-MAX_PAST_HOURS, MAX_FWD_HOURS + 1))
+    start, end = st.select_slider("Hours in the loop", options=opts, value=(-MAX_PAST_HOURS, 0),
+                                  format_func=_offset_label, key="gif_range")
+    c1, c2, c3 = st.columns(3)
+    frame_ms = c1.number_input("Time per frame (ms)", 150, 3000, 700, 50, key="gif_frame_ms")
+    pause_ms = c2.number_input("Extra pause on last frame (ms)", 0, 5000, 1300, 100, key="gif_pause_ms")
+    size_lbl = c3.selectbox("Size", list(GIF_SIZES), index=1, key="gif_size")
+    hours = list(range(start, end + 1))
+    st.caption(f"{len(hours)} frames. Hours already viewed are instant; others take about as long as a normal map"
+               + (" (forecast frames use the HRRR forecast files)." if end > 0 else "."))
+    settings = (param, wfo, cwa, start, end, frame_ms, pause_ms, size_lbl)
+    if st.button("Build GIF", type="primary", width='stretch', disabled=len(hours) < 2):
+        prog = st.progress(0.0, text="Starting...")
+        pngs = []
+        try:
+            for i, off in enumerate(hours):
+                prog.progress(i / len(hours), text=f"Rendering {_offset_label(off)} ({i + 1} of {len(hours)})...")
+                path = download_hrrr_forecast(off)[0] if off > 0 else download_sfcoa(off)[0]
+                pngs.append(render_map_png(path, param, wfo, cwa))
+            prog.progress(1.0, text="Putting the frames together...")
+            st.session_state['gif_result'] = (settings, build_gif(pngs, frame_ms, pause_ms, GIF_SIZES[size_lbl]))
+            prog.empty()
+        except Exception as e:
+            prog.empty()
+            st.error(f"Could not build the GIF: {e}")
+    res = st.session_state.get('gif_result')
+    if res and res[0] == settings:
+        gif = res[1]
+        b64 = base64.b64encode(gif).decode()
+        st.markdown(f'<img src="data:image/gif;base64,{b64}" style="width:100%;height:auto;" alt="Map loop">',
+                    unsafe_allow_html=True)
+        slug = re.sub(r'[^A-Za-z0-9]+', '_', f"{param}_{wfo}").strip('_')[:60]
+        name = f"mesoviewer_{slug}_{_offset_label(start).split(' ')[0]}_to_{_offset_label(end).split(' ')[0]}.gif"
+        name = name.replace('+', 'p').replace('-', 'm').replace('·', '')
+        kw = dict(label=f"Download GIF ({len(gif) / 1e6:.1f} MB)", data=gif, file_name=name,
+                  mime='image/gif', width='stretch')
+        try:
+            st.download_button(**kw, on_click='ignore')   # newer Streamlit: don't rerun on download
+        except TypeError:
+            st.download_button(**kw)
+
+
+if _dialog is not None:
+    gif_dialog = _dialog("Create GIF", width="large")(_gif_dialog_body)
+else:
+    def gif_dialog(param, wfo, cwa):
+        with st.expander("Create GIF", expanded=True):
+            _gif_dialog_body(param, wfo, cwa)
+
+if open_gif:
+    gif_dialog(param_sel, wfo_sel, show_cwa)
 
 
 def memory_readout():
