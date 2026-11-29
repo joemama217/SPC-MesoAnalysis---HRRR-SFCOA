@@ -373,12 +373,14 @@ class _Column:
             out.append(lo + w * (f[i_hi, cols] - lo))
         return out
 
-    def parcel(self, p0, T0, q0, active, p_top=150.0, n_steps=40):
-        """CAPE, CIN (<=0) and EL height AGL for parcels from (p0, T0, q0); only 'active' columns."""
+    def parcel(self, p0, T0, q0, active, p_top=150.0, n_steps=40, return_lfc=False):
+        """CAPE, CIN (<=0) and EL height AGL (and LFC height AGL if return_lfc) for parcels from
+        (p0, T0, q0); only 'active' columns."""
         idx = np.nonzero(active)[0]
         cape = np.zeros(self.n); cin = np.zeros(self.n); el = np.full(self.n, np.nan)
+        lfc = np.full(self.n, np.nan)
         if idx.size == 0:
-            return cape, cin, el
+            return (cape, cin, el, lfc) if return_lfc else (cape, cin, el)
         sub = _Column.__new__(_Column)
         sub.p = self.p
         for a in ('T', 'q', 'Z', 'U', 'V', 'Tv', 'above', 'zagl'):
@@ -404,6 +406,7 @@ class _Column:
         tp_a = T0.copy()
         found = np.zeros(sub.n, bool)
         c_cape = np.zeros(sub.n); c_cin = np.zeros(sub.n); c_el = np.full(sub.n, np.nan)
+        c_lfc = np.full(sub.n, np.nan)
         zero = np.zeros(sub.n)
         for s in range(n_steps):
             lpa, lpb = lnp0 + s * dl, lnp0 + (s + 1) * dl
@@ -422,14 +425,15 @@ class _Column:
             tve, z_m = sub.env_at_p(p_m, [sub.Tv, sub.zagl], [sub.Tv2, zero])
             de = _RD * (tvp - tve) * (-dl)            # J/kg for this step
             new_lfc = (~found) & (de > 0) & sat
+            c_lfc = np.where(new_lfc, z_m, c_lfc)
             found |= new_lfc
             c_cin += np.where(~found, np.minimum(de, 0.0), 0.0)
             c_cape += np.where(found, np.maximum(de, 0.0), 0.0)
             c_el = np.where(found & (de > 0), z_m, c_el)
             tp_a = tp_b
         c_cin = np.where(found, c_cin, -9999.0)
-        cape[idx], cin[idx], el[idx] = c_cape, c_cin, c_el
-        return cape, cin, el
+        cape[idx], cin[idx], el[idx], lfc[idx] = c_cape, c_cin, c_el, c_lfc
+        return (cape, cin, el, lfc) if return_lfc else (cape, cin, el)
 
 
 def fc_derived_core(p_1d, T, q, Z, U, V, psfc, T2, Td2, zsfc, u10, v10, ustm, vstm, mucape, mucin,
@@ -502,7 +506,8 @@ def _fc_eff_part(col, out, psfc, T2, q2, ustm, vstm, lmu, lmv, mucape, mucin):
         best = np.where(better, te, best)
         mp, mt, mq = np.where(better, p0, mp), np.where(better, T0, mt), np.where(better, q0, mq)
     has_layer = ~np.isnan(base)
-    _, _, mu_el = col.parcel(mp, mt, mq, active & has_layer)
+    _, _, mu_el, mu_lfc = col.parcel(mp, mt, mq, active & has_layer, return_lfc=True)
+    out['mu_el_hght_agl'], out['mu_lfc_hght_agl'] = mu_el, mu_lfc
     has = ~np.isnan(base)
     out['eil_bottom_hght_agl'] = base
     out['eil_top_hght_agl'] = top
@@ -2340,9 +2345,11 @@ PARAMETERS['Hodographs'] = {
     'hodo_spacing_km_wfo': 50.0,       # ... and on WFO views
     'hodo_avg_pts_region': 3,          # winds averaged over a (2n+1)^2 box of 3-km points (~21 km)
     'hodo_avg_pts_wfo': 2,             # (~15 km)
-    'hodo_min_sbcape': 100.0,          # J/kg: only plot where SBCAPE is at least this
+    'hodo_min_mucape': 100.0,          # J/kg: SPC plots hodographs only where MUCAPE >= 100
     'hodo_ring_kt': 40.0,              # dashed ring speed
     'hodo_top_m': 9000.0,
+    'hodo_show_lfc_line': False,       # SPC's orange dashed "LFC above effective layer" line; off until we know
+                                       # exactly what SPC draws (currently RM -> wind at the MU LFC)
     # (top of layer m, color): SPC-style layer colors
     'hodo_layers': [(1000, '#d02fd0'), (3000, '#e00000'), (6000, '#00a800'), (9000, '#e0b800')],
 }
@@ -3566,11 +3573,11 @@ def _draw_hodographs(ax, ds, wfo, cfg, lons, lats, x_proj, y_proj):
 
     msg = None
     if RR.size:
-        sbcape = gather('sb_cape', RR, CC)
-        ok = np.nan_to_num(sbcape) >= cfg['hodo_min_sbcape']
+        mucape_pts = gather('mu_cape', RR, CC)
+        ok = np.nan_to_num(mucape_pts) >= cfg['hodo_min_mucape']
         RR, CC = RR[ok], CC[ok]
     if RR.size == 0:
-        msg = f"No hodographs: SBCAPE is below {cfg['hodo_min_sbcape']:.0f} J/kg everywhere in this view"
+        msg = f"No hodographs: MUCAPE is below {cfg['hodo_min_mucape']:.0f} J/kg everywhere in this view"
     if msg:
         ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha='center', va='center', fontsize=12, zorder=10,
                 bbox=dict(facecolor='white', alpha=0.9, edgecolor='#888', boxstyle='round,pad=0.6'))
@@ -3596,22 +3603,38 @@ def _draw_hodographs(ax, ds, wfo, cfg, lons, lats, x_proj, y_proj):
     col = _Column(p_1d, T, q, Z, U, V, psfc, g2['tmpk_2m'], q2, zsfc, g2['uwin_10m'], g2['vwin_10m'])
     heights = np.arange(0.0, cfg['hodo_top_m'] + 1.0, 250.0)
     uh, vh = map(np.array, zip(*[col.wind_at(h) for h in heights]))          # (nh, npts) m/s
+    rmu, rmv = g2['supercell_right_mover_u'], g2['supercell_right_mover_v']
+    # Effective inflow layer and the MU parcel's LFC / EL, computed for these columns with the same
+    # parcel code everywhere (SFCOA files only carry the layer base).
+    nan = np.full(RR.size, np.nan)
+    eb = et = mu_el = mu_lfc = nan
+    if g2['mu_cape'] is not None and g2['mu_cinh'] is not None:
+        eff = fc_derived_core(p_1d, T, q, Z, U, V, psfc, g2['tmpk_2m'], td2, zsfc, g2['uwin_10m'], g2['vwin_10m'],
+                              rmu, rmv, g2['mu_cape'], -np.abs(g2['mu_cinh']), parts='eff',
+                              left_mover=(rmu, rmv))   # left mover only feeds a field not used here
+        eb, et = eff['eil_bottom_hght_agl'], eff['eil_top_hght_agl']
+        mu_el, mu_lfc = eff['mu_el_hght_agl'], eff['mu_lfc_hght_agl']
+    # Bunkers mean wind (brown square), SPC definition: pressure-weighted mean from the effective inflow
+    # base to 65% of the MU equilibrium level height. Without an effective layer: 0-6 km mean.
     m6 = heights <= 6000.0
     mean_u, mean_v = uh[m6].mean(axis=0), vh[m6].mean(axis=0)
-    rmu, rmv = g2['supercell_right_mover_u'], g2['supercell_right_mover_v']
+    deep = np.isfinite(eb) & np.isfinite(mu_el) & (0.65 * mu_el > eb + 250.0)
+    if deep.any():
+        frac = np.linspace(0.0, 1.0, 31)[:, None]
+        zb, zt = np.where(deep, eb, 0.0), np.where(deep, 0.65 * mu_el, 6000.0)
+        lnp_lev = np.broadcast_to(np.log(col.p)[:, None], col.Z.shape)
+        su, sv, sp = 0.0, 0.0, 0.0
+        for f in frac[:, 0]:
+            h = zb + f * (zt - zb)
+            u_, v_ = col.wind_at(h)
+            (lnp_,) = col.at_height(h, [lnp_lev], [np.log(psfc)])
+            w = np.exp(lnp_)
+            su, sv, sp = su + w * u_, sv + w * v_, sp + w
+        mean_u, mean_v = np.where(deep, su / sp, mean_u), np.where(deep, sv / sp, mean_v)
     if g2['supercell_left_mover_u'] is not None:
         lmu, lmv = g2['supercell_left_mover_u'], g2['supercell_left_mover_v']
     else:
         lmu, lmv = 2 * mean_u - rmu, 2 * mean_v - rmv
-    # effective inflow layer: from the file when it has both ends, otherwise computed for these columns
-    if g2['eil_bottom_hght_agl'] is not None and g2['eil_top_hght_agl'] is not None:
-        eb, et = g2['eil_bottom_hght_agl'], g2['eil_top_hght_agl']
-    elif g2['mu_cape'] is not None and g2['mu_cinh'] is not None:
-        eff = fc_derived_core(p_1d, T, q, Z, U, V, psfc, g2['tmpk_2m'], td2, zsfc, g2['uwin_10m'], g2['vwin_10m'],
-                              rmu, rmv, g2['mu_cape'], -np.abs(g2['mu_cinh']), parts='eff', left_mover=(lmu, lmv))
-        eb, et = eff['eil_bottom_hght_agl'], eff['eil_top_hght_agl']
-    else:
-        eb = et = np.full(RR.size, np.nan)
 
     # map placement: rotate earth-relative winds so north points to local map north
     x0, y0 = x_proj[RR, CC], y_proj[RR, CC]
@@ -3646,6 +3669,13 @@ def _draw_hodographs(ax, ds, wfo, cfg, lons, lats, x_proj, y_proj):
         polys.append([(rx[i], ry[i]), (bx[i], by[i])] + list(zip(hx[sel, i], hy[sel, i])) + [(tx[i], ty[i])])
     if polys:
         ax.add_collection(PolyCollection(polys, facecolors='#7ec8f0', edgecolors='none', alpha=0.75, zorder=2.8))
+    # LFC above the effective inflow layer: orange dashed line from the right-mover to the LFC wind
+    lfc_high = np.isfinite(et) & np.isfinite(mu_lfc) & (mu_lfc > et)
+    if cfg.get('hodo_show_lfc_line') and lfc_high.any():
+        fx, fy = to_map(*col.wind_at(np.where(lfc_high, mu_lfc, 0.0)))
+        lines = [[(rx[i], ry[i]), (fx[i], fy[i])] for i in np.nonzero(lfc_high)[0]]
+        ax.add_collection(LineCollection(lines, colors='#ff8c00', linewidths=lw * 0.9, linestyles=(0, (3, 2)),
+                                         zorder=3.3))
     # hodograph lines colored by layer
     segs, cols = [], []
     for j in range(len(heights) - 1):
@@ -3666,11 +3696,13 @@ def _draw_hodographs(ax, ds, wfo, cfg, lons, lats, x_proj, y_proj):
                for (lo, (top, c)) in zip([0] + [t for t, _ in cfg['hodo_layers'][:-1]], cfg['hodo_layers'])]
     handles += [Line2D([], [], marker='o', color='#e00000', ls='none', label='Bunkers RM'),
                 Line2D([], [], marker='o', color='#1e5ae6', ls='none', label='Bunkers LM'),
-                Line2D([], [], marker='s', mfc='none', mec='#6b2a00', ls='none', label='0-6 km mean wind'),
+                Line2D([], [], marker='s', mfc='none', mec='#6b2a00', ls='none', label='Bunkers mean wind'),
                 Line2D([], [], color='#7ec8f0', lw=6, alpha=0.75, label='Effective inflow layer')]
+    if cfg.get('hodo_show_lfc_line'):
+        handles.append(Line2D([], [], color='#ff8c00', ls=(0, (3, 2)), lw=1.5, label='LFC above eff. layer'))
     ax.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, -0.015), ncol=4, fontsize=7,
               frameon=False, handlelength=1.6, columnspacing=1.2, title_fontsize=7,
-              title=(f"Dashed ring = {cfg['hodo_ring_kt']:.0f} kt  |  plotted where SBCAPE ≥ {cfg['hodo_min_sbcape']:.0f} J/kg  |  "
+              title=(f"Dashed ring = {cfg['hodo_ring_kt']:.0f} kt  |  plotted where MUCAPE ≥ {cfg['hodo_min_mucape']:.0f} J/kg  |  "
                      f"winds averaged over ~{(2 * k + 1) * HRRR_DX_KM:.0f} km"))
 
 
