@@ -1511,7 +1511,10 @@ for _n in ('850mb Wind Speed (kt)', '500mb Wind Speed (kt)', '300mb Wind Speed (
 # --- Readability round 3: thinner contours, smaller / sparser CONUS barbs ---
 for _n in ('500mb Wind Speed (kt)', '300mb Wind Speed (kt)'):
     _spc_set(_n, conus_barb_thin=1.5)                     # ~1/3 fewer barbs each way on Full CONUS
-_spc_set('300mb Wind Speed (kt)', div_linewidth=0.9, div_smoothing=6)   # 6 grid pts x 3 km = ~18 km (was 15 pts / ~45 km)
+_spc_set('300mb Wind Speed (kt)', div_linewidth=0.9, div_smoothing=12)  # 12 grid pts x 3 km = ~36 km (was 6 / ~18 km)
+# Nov 29: smooth winds (barbs + isotachs) on the 850/500/300mb maps
+for _n in ('850mb Wind Speed (kt)', '500mb Wind Speed (kt)', '300mb Wind Speed (kt)'):
+    _spc_set(_n, wind_smooth_km=9.0, wind_smooth_km_conus=24.0)
 _spc_set('Sfc Vorticity / Sfc - 3km MLCAPE', vort_linewidth=0.7,
          cape3_linewidths=[1.0] * len(PARAMETERS.get('Sfc Vorticity / Sfc - 3km MLCAPE', {}).get('cape3_levels', [])))
 _spc_set('Moisture Convergence & Mixing Ratio', mconv_linewidth=0.9)
@@ -2652,14 +2655,14 @@ def get_parameter_data(ds_main, param_key):
 # --- SHARED DRAWING HELPERS ---
 HRRR_DX_KM = 3.0
 
-def _sigma_pts(cfg, wfo):
+def _sigma_pts(cfg, wfo, key='smooth_sigma_km'):
     """Gaussian smoothing width in grid points from a width in km (0 = off).
-    Full CONUS uses 'smooth_sigma_km_conus' when set, since a whole-country view needs smoother lines."""
-    km = cfg.get('smooth_sigma_km', 0.0)
+    Full CONUS uses '<key>_conus' when set, since a whole-country view needs smoother lines."""
+    km = cfg.get(key, 0.0)
     if wfo == 'Full CONUS':
-        km = cfg.get('smooth_sigma_km_conus', km)
+        km = cfg.get(key + '_conus', km)
     elif is_region(wfo):   # regional view: halfway between WFO and CONUS smoothing
-        km = 0.5 * (km + cfg.get('smooth_sigma_km_conus', km))
+        km = 0.5 * (km + cfg.get(key + '_conus', km))
     return float(km) / HRRR_DX_KM
 
 
@@ -3217,7 +3220,11 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
                      length=barb_len, color='black', linewidth=0.6, transform=ccrs.PlateCarree(), zorder=3)
 
     elif cfg['plot_type'] == 'upper_air':
-        u_c, v_c = _crop(wind_data[0]), _crop(wind_data[1])
+        sig_w = _sigma_pts(cfg, wfo, 'wind_smooth_km')
+        u_c, v_c = _smooth(_crop(wind_data[0]), sig_w), _smooth(_crop(wind_data[1]), sig_w)
+        if sig_w > 0:
+            data = np.asarray(data, dtype=np.float64).copy()
+            data[r0:r1, c0:c1] = _smooth(_crop(data), sig_w)   # isotachs from the same smoothed winds' speed
         if cfg.get('plot_rh') and 'mean_rh' in extra_fields:
             rh_sub = _crop(extra_fields['mean_rh'])[::skip_fill, ::skip_fill]
             if cfg.get('rh_hatch'):
