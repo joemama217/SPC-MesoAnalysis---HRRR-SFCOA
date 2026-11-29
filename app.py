@@ -224,33 +224,288 @@ HRRR_URLS = [   # AWS first (no rate limits), NOMADS as backup
     "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{d}/conus/hrrr.t{h:02d}z.wrf{kind}f{f:02d}.grib2",
     "https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/hrrr.{d}/conus/hrrr.t{h:02d}z.wrf{kind}f{f:02d}.grib2",
 ]
-# maps available on forecast hours -> note added to the title
-FORECAST_PARAMS = {
-    'Surface Temp, Dewpoint, and PMSL': '',
-    'Surface-Based CAPE & CIN': '',
+# All maps work on forecast hours; these get a note in the title
+FORECAST_NOTES = {
     '100mb Mixed-Layer CAPE & CIN': ' [HRRR 90mb mixed layer]',
-    'Surface - 6km Shear (kt)': '',
-    'Sfc-1km SRH & Inflow Base': '',
-    'Sfc-3km SRH': '',
-    '850mb Wind Speed (kt)': '',
-    '500mb Wind Speed (kt)': '',
 }
+FORECAST_PARAMS = None   # None = every map
 # SFCOA variable name -> HRRR "VAR:level" in the sfc file
 HRRR_SFC_FIELDS = {
     'tmpk_2m': 'TMP:2 m above ground', 'dwpk_2m': 'DPT:2 m above ground',
     'uwin_10m': 'UGRD:10 m above ground', 'vwin_10m': 'VGRD:10 m above ground',
-    'pres_msl': 'MSLMA:mean sea level', 'pres_sfc': 'PRES:surface',
+    'pres_msl': 'MSLMA:mean sea level', 'pres_sfc': 'PRES:surface', 'hght_sfc': 'HGT:surface',
     'sb_cape': 'CAPE:surface', 'sb_cinh': 'CIN:surface',
     'ml_cape': 'CAPE:90-0 mb above ground', 'ml_cinh': 'CIN:90-0 mb above ground',
+    'mu_cape': 'CAPE:255-0 mb above ground', 'mu_cinh': 'CIN:255-0 mb above ground',
     'srh_0_1km': 'HLCY:1000-0 m above ground', 'srh_0_3km': 'HLCY:3000-0 m above ground',
+    'shear_0_1km_u': 'VUCSH:0-1000 m above ground', 'shear_0_1km_v': 'VVCSH:0-1000 m above ground',
     'shear_0_6km_u': 'VUCSH:0-6000 m above ground', 'shear_0_6km_v': 'VVCSH:0-6000 m above ground',
     'supercell_right_mover_u': 'USTM:0-6000 m above ground', 'supercell_right_mover_v': 'VSTM:0-6000 m above ground',
+    'pwat': 'PWAT:entire atmosphere (considered as a single layer)',
 }
-HRRR_PRS_LEVELS = [850, 500]
-HRRR_PRS_FIELDS = {'hght': 'HGT', 'tmpk': 'TMP', 'uwin': 'UGRD', 'vwin': 'VGRD'}
+HRRR_PRS_LEVELS = list(range(1000, 499, -25)) + [450, 400, 350, 300, 250, 200, 150, 100]
+HRRR_PRS_FIELDS = {'hght': 'HGT', 'tmpk': 'TMP', 'uwin': 'UGRD', 'vwin': 'VGRD', 'mixr': 'SPFH'}
+# 3D fields are stored as 16-bit integers (scale, offset): ~4x smaller on disk, plenty of precision
+_PACK = {'tmpk': (0.01, 250.0), 'hght': (0.5, 8000.0), 'uwin': (0.01, 0.0), 'vwin': (0.01, 0.0),
+         'mixr': (1e-6, 0.0325)}
+_UNITS = {'tmpk': 'K', 'hght': 'm', 'uwin': 'm/s', 'vwin': 'm/s', 'mixr': 'kg/kg'}
 # (u, v) pairs to turn from HRRR grid-relative into earth-relative
-HRRR_UV_PAIRS = [('uwin_10m', 'vwin_10m'), ('shear_0_6km_u', 'shear_0_6km_v'),
+HRRR_UV_PAIRS = [('uwin_10m', 'vwin_10m'), ('shear_0_1km_u', 'shear_0_1km_v'), ('shear_0_6km_u', 'shear_0_6km_v'),
                  ('supercell_right_mover_u', 'supercell_right_mover_v')]
+FC_DERIVED_NAMES = ['shear_0_3km_u', 'shear_0_3km_v', 'shear_0_8km_u', 'shear_0_8km_v', 'lapse_rate_0_3km',
+                    'lapse_rate_700_500hPa', 'supercell_left_mover_u', 'supercell_left_mover_v', 'srh_0_500m',
+                    'ml_lcl_hght_agl', 'sb_lcl_hght_agl', 'eil_bottom_hght_agl', 'eil_top_hght_agl', 'srh_eff',
+                    'srh_eff_left', 'effective_shear_u', 'effective_shear_v']
+
+
+# ---- HRRR forecast: derived sounding fields (pure numpy; columns along axis 1) ----
+_RD, _CPD, _LV, _EPS, _G0 = 287.058, 1005.7, 2.501e6, 0.62198, 9.80665
+_KAPPA = _RD / _CPD
+
+
+def _es_hpa(t_k):
+    return 6.112 * np.exp(17.67 * (t_k - 273.15) / (t_k - 29.65))
+
+
+def _td_from_q(p_hpa, q):
+    e = np.maximum(p_hpa * q / (_EPS + q), 1e-5)
+    ln_e = np.log(e / 6.112)
+    return 243.5 * ln_e / (17.67 - ln_e) + 273.15
+
+
+def _lcl_t(t_k, td_k):
+    """Bolton (1980) LCL temperature."""
+    return 1.0 / (1.0 / np.maximum(td_k - 56.0, 1.0) + np.log(np.maximum(t_k / td_k, 1.0)) / 800.0) + 56.0
+
+
+class _Column:
+    """Sounding columns (bottom-up pressure levels plus the surface) with interpolation helpers."""
+
+    def __init__(self, p_1d, T, q, Z, U, V, psfc, T2, q2, zsfc, u10, v10):
+        order = np.argsort(-p_1d)
+        self.p = p_1d[order]
+        self.T, self.q, self.Z, self.U, self.V = T[order], q[order], Z[order], U[order], V[order]
+        self.psfc, self.T2, self.q2, self.zsfc, self.u10, self.v10 = psfc, T2, q2, zsfc, u10, v10
+        self.above = (self.p[:, None] < psfc[None, :] - 0.5) & (self.Z > zsfc[None, :] + 1.0)
+        self.zagl = self.Z - zsfc[None, :]
+        self.Tv = self.T * (1.0 + 0.608 * self.q)
+        self.Tv2 = T2 * (1.0 + 0.608 * q2)
+        self.n = psfc.shape[0]
+
+    def at_height(self, h, fields_lev, fields_sfc):
+        """Linear-in-height values at h m AGL (h: scalar or per-column). Below the lowest point -> surface."""
+        h = np.broadcast_to(np.asarray(h, dtype=np.float64), (self.n,))
+        out = [np.full(self.n, np.nan) for _ in fields_lev]
+        z_prev = np.zeros(self.n)
+        prev = [np.asarray(s, dtype=np.float64).copy() for s in fields_sfc]
+        done = h <= 0.0
+        for k, o in enumerate(out):
+            o[done] = prev[k][done]
+        for lev in range(self.p.shape[0]):
+            ok = self.above[lev]
+            z_k = self.zagl[lev]
+            hit = ok & ~done & (h <= z_k)
+            if hit.any():
+                w = np.clip((h - z_prev) / np.maximum(z_k - z_prev, 1e-3), 0.0, 1.0)
+                for k, f in enumerate(fields_lev):
+                    out[k] = np.where(hit, prev[k] + w * (f[lev] - prev[k]), out[k])
+                done |= hit
+            z_prev = np.where(ok, z_k, z_prev)
+            for k, f in enumerate(fields_lev):
+                prev[k] = np.where(ok, f[lev], prev[k])
+        for k in range(len(out)):   # above the top: top value
+            out[k] = np.where(done, out[k], prev[k])
+        return out
+
+    def wind_at(self, h):
+        return self.at_height(h, [self.U, self.V], [self.u10, self.v10])
+
+    def srh(self, zb, zt, cx, cy):
+        """Storm-relative helicity between zb and zt m AGL (per-column arrays allowed)."""
+        zb = np.broadcast_to(np.asarray(zb, dtype=np.float64), (self.n,))
+        zt = np.broadcast_to(np.asarray(zt, dtype=np.float64), (self.n,))
+        ub, vb = self.wind_at(zb)
+        ut, vt = self.wind_at(zt)
+        total = np.zeros(self.n)
+        pu, pv = ub, vb
+        for lev in range(self.p.shape[0]):
+            inside = self.above[lev] & (self.zagl[lev] > zb) & (self.zagl[lev] < zt)
+            if not inside.any():
+                continue
+            u, v = self.U[lev], self.V[lev]
+            term = (u - cx) * (pv - cy) - (pu - cx) * (v - cy)
+            total += np.where(inside, term, 0.0)
+            pu, pv = np.where(inside, u, pu), np.where(inside, v, pv)
+        total += (ut - cx) * (pv - cy) - (pu - cx) * (vt - cy)
+        return total
+
+    def env_at_p(self, p_m, levs, sfc):
+        """Values interpolated in ln(p) at pressures p_m (per column)."""
+        p = self.p
+        i_hi = np.clip(np.searchsorted(-p, -p_m), 0, p.shape[0] - 1)
+        i_lo = np.maximum(i_hi - 1, 0)
+        cols = np.arange(self.n)
+        use_sfc = (i_hi == 0) | (p[i_lo] >= self.psfc)
+        p_lo = np.where(use_sfc, self.psfc, p[i_lo])
+        p_hi = p[i_hi]
+        w = np.clip((np.log(p_m) - np.log(p_lo)) / np.minimum(np.log(p_hi) - np.log(p_lo), -1e-6), 0.0, 1.0)
+        out = []
+        for f, s in zip(levs, sfc):
+            lo = np.where(use_sfc, s, f[i_lo, cols])
+            out.append(lo + w * (f[i_hi, cols] - lo))
+        return out
+
+    def parcel(self, p0, T0, q0, active, p_top=150.0, n_steps=40):
+        """CAPE, CIN (<=0) and EL height AGL for parcels from (p0, T0, q0); only 'active' columns."""
+        idx = np.nonzero(active)[0]
+        cape = np.zeros(self.n); cin = np.zeros(self.n); el = np.full(self.n, np.nan)
+        if idx.size == 0:
+            return cape, cin, el
+        sub = _Column.__new__(_Column)
+        sub.p = self.p
+        for a in ('T', 'q', 'Z', 'U', 'V', 'Tv', 'above', 'zagl'):
+            setattr(sub, a, getattr(self, a)[:, idx])
+        for a in ('psfc', 'T2', 'q2', 'zsfc', 'u10', 'v10', 'Tv2'):
+            setattr(sub, a, getattr(self, a)[idx])
+        sub.n = idx.size
+        p0, T0, q0 = p0[idx], T0[idx], q0[idx]
+        theta0 = T0 * (1000.0 / p0) ** _KAPPA
+        t_lcl = _lcl_t(T0, np.minimum(_td_from_q(p0, q0), T0))
+        p_lcl = p0 * (t_lcl / T0) ** (1.0 / _KAPPA)
+        lnp0, lnpt = np.log(p0), np.log(np.minimum(p_top, p0 - 1.0))
+        dl = (lnpt - lnp0) / n_steps
+
+        def moist_step(t, p, dlnp):
+            def gam(tt, pp):
+                qs = _EPS * _es_hpa(tt) / np.maximum(pp - _es_hpa(tt), 1.0)
+                return (_RD * tt + _LV * qs) / (_CPD + (_LV ** 2 * qs * _EPS) / (_RD * tt ** 2))
+            g1 = gam(t, p)
+            t_mid = t + 0.5 * g1 * dlnp
+            return t + gam(t_mid, p * np.exp(0.5 * dlnp)) * dlnp
+
+        tp_a = T0.copy()
+        found = np.zeros(sub.n, bool)
+        c_cape = np.zeros(sub.n); c_cin = np.zeros(sub.n); c_el = np.full(sub.n, np.nan)
+        zero = np.zeros(sub.n)
+        for s in range(n_steps):
+            lpa, lpb = lnp0 + s * dl, lnp0 + (s + 1) * dl
+            pa, pb = np.exp(lpa), np.exp(lpb)
+            dry_b = theta0 * (pb / 1000.0) ** _KAPPA
+            cross = (pa > p_lcl) & (pb <= p_lcl)
+            p_start = np.where(cross, p_lcl, pa)
+            t_start = np.where(cross, t_lcl, tp_a)
+            moist_b = moist_step(t_start, p_start, lpb - np.log(p_start))
+            tp_b = np.where(pb > p_lcl, dry_b, moist_b)
+            p_m = np.exp(0.5 * (lpa + lpb))
+            tp_m = 0.5 * (tp_a + tp_b)
+            sat = p_m <= p_lcl
+            qp = np.where(sat, _EPS * _es_hpa(tp_m) / np.maximum(p_m - _es_hpa(tp_m), 1.0), q0)
+            tvp = tp_m * (1.0 + 0.608 * qp)
+            tve, z_m = sub.env_at_p(p_m, [sub.Tv, sub.zagl], [sub.Tv2, zero])
+            de = _RD * (tvp - tve) * (-dl)            # J/kg for this step
+            new_lfc = (~found) & (de > 0) & sat
+            found |= new_lfc
+            c_cin += np.where(~found, np.minimum(de, 0.0), 0.0)
+            c_cape += np.where(found, np.maximum(de, 0.0), 0.0)
+            c_el = np.where(found & (de > 0), z_m, c_el)
+            tp_a = tp_b
+        c_cin = np.where(found, c_cin, -9999.0)
+        cape[idx], cin[idx], el[idx] = c_cape, c_cin, c_el
+        return cape, cin, el
+
+
+def fc_derived_core(p_1d, T, q, Z, U, V, psfc, T2, Td2, zsfc, u10, v10, ustm, vstm, mucape, mucin):
+    """All 2D fields the forecast files need that HRRR does not output. Arrays: (nz, n) and (n,)."""
+    q2 = _EPS * _es_hpa(Td2) / np.maximum(psfc - _es_hpa(Td2), 1.0)
+    col = _Column(p_1d, T, q, Z, U, V, psfc, T2, q2, zsfc, u10, v10)
+    out = {}
+    # shear and lapse rates
+    for name, h in (('0_3km', 3000.0), ('0_8km', 8000.0)):
+        u, v = col.wind_at(h)
+        out[f'shear_{name}_u'], out[f'shear_{name}_v'] = u - u10, v - v10
+    (t3,) = col.at_height(3000.0, [col.T], [T2])
+    out['lapse_rate_0_3km'] = (T2 - t3) / 3.0
+    k7, k5 = int(np.argmin(np.abs(col.p - 700))), int(np.argmin(np.abs(col.p - 500)))
+    out['lapse_rate_700_500hPa'] = (col.T[k7] - col.T[k5]) / np.maximum((col.Z[k5] - col.Z[k7]) / 1000.0, 0.1)
+    # Bunkers left mover from the 0-6 km mean wind (left = 2 x mean - right)
+    us, vs = zip(*[col.wind_at(h) for h in np.arange(0.0, 6001.0, 500.0)])
+    um, vm = np.mean(us, axis=0), np.mean(vs, axis=0)
+    out['supercell_left_mover_u'], out['supercell_left_mover_v'] = 2 * um - ustm, 2 * vm - vstm
+    out['srh_0_500m'] = col.srh(0.0, 500.0, ustm, vstm)
+    # 100 mb mixed-layer LCL height
+    th2 = T2 * (1000.0 / psfc) ** _KAPPA
+    in_ml = col.above & (col.p[:, None] >= psfc[None, :] - 100.0)
+    cnt = in_ml.sum(axis=0) + 1.0
+    th_ml = (th2 + np.where(in_ml, col.T * (1000.0 / col.p[:, None]) ** _KAPPA, 0).sum(axis=0)) / cnt
+    q_ml = (q2 + np.where(in_ml, col.q, 0).sum(axis=0)) / cnt
+    t_ml = th_ml * (psfc / 1000.0) ** _KAPPA
+    out['ml_lcl_hght_agl'] = (_CPD / _G0) * (t_ml - _lcl_t(t_ml, np.minimum(_td_from_q(psfc, q_ml), t_ml)))
+    out['sb_lcl_hght_agl'] = (_CPD / _G0) * (T2 - _lcl_t(T2, np.minimum(Td2, T2)))
+    # effective inflow layer (Thompson et al. 2007): lowest contiguous parcels with CAPE>=100, CIN>=-250
+    active = (mucape >= 100.0) & (mucin >= -250.0)
+    base = np.full(col.n, np.nan); top = np.full(col.n, np.nan)
+    ended = np.zeros(col.n, bool)
+    cands = [(psfc, T2, q2, np.zeros(col.n), np.ones(col.n, bool))]
+    for lev in range(col.p.shape[0]):
+        ok = col.above[lev] & (col.p[lev] >= psfc - 300.0)
+        if ok.any():
+            cands.append((np.full(col.n, col.p[lev]), col.T[lev], col.q[lev], col.zagl[lev], ok))
+    for p0, T0, q0, z0, ok in cands:
+        run = active & ok & ~ended          # columns whose layer already ended stop here
+        if not run.any():
+            continue
+        # only the CAPE>=100 / CIN>=-250 test matters here, so lift to 300 hPa (stopping early can only undercount CAPE)
+        cape, cin, _ = col.parcel(np.where(run, p0, 1000.0), T0, q0, run, p_top=300.0, n_steps=24)
+        passed = run & (cape >= 100.0) & (cin >= -250.0)
+        new = passed & np.isnan(base)
+        base = np.where(new, z0, base)
+        top = np.where(passed, z0, top)
+        ended |= run & ~passed & ~np.isnan(base)
+    # most-unstable parcel = highest theta-e in the lowest 300 hPa; lifted once for its EL height
+    def _thetae(p0, T0, q0):
+        tl = _lcl_t(T0, np.minimum(_td_from_q(p0, q0), T0))
+        return T0 * (1000.0 / p0) ** (0.2854 * (1 - 0.28 * q0)) * np.exp(q0 * (1 + 0.81 * q0) * (3376.0 / tl - 2.54))
+    best = np.full(col.n, -1.0); mp, mt, mq = psfc.copy(), T2.copy(), q2.copy()
+    for p0, T0, q0, z0, ok in cands:
+        te = np.where(ok, _thetae(p0, T0, q0), -1.0)
+        better = te > best
+        best = np.where(better, te, best)
+        mp, mt, mq = np.where(better, p0, mp), np.where(better, T0, mt), np.where(better, q0, mq)
+    has_layer = ~np.isnan(base)
+    _, _, mu_el = col.parcel(mp, mt, mq, active & has_layer)
+    has = ~np.isnan(base)
+    out['eil_bottom_hght_agl'] = base
+    out['eil_top_hght_agl'] = top
+    srh_r = col.srh(np.where(has, base, 0.0), np.where(has, top, 1.0), ustm, vstm)
+    srh_l = col.srh(np.where(has, base, 0.0), np.where(has, top, 1.0),
+                    out['supercell_left_mover_u'], out['supercell_left_mover_v'])
+    out['srh_eff'] = np.where(has, srh_r, 0.0)
+    out['srh_eff_left'] = np.where(has, srh_l, 0.0)
+    ub, vb = col.wind_at(np.where(has, base, 0.0))
+    h_top = np.where(has & np.isfinite(mu_el), np.maximum(0.5 * mu_el, np.where(has, base, 0.0)), 0.0)
+    ut, vt = col.wind_at(h_top)
+    out['effective_shear_u'] = np.where(has, ut - ub, 0.0)
+    out['effective_shear_v'] = np.where(has, vt - vb, 0.0)
+    return out
+
+
+def _fc_derived_strip(ds, z_dim):
+    """_in_strips worker: derived 2D fields for one strip of the forecast file."""
+    p = ds[z_dim].values.astype(np.float64)
+    p = p / 100.0 if p.max() > 2000 else p
+    sp = [d for d in ds['tmpk'].dims if d != z_dim]
+    shape = ds['tmpk_2m'].shape
+
+    def g3(n):
+        a = ds[n].transpose(z_dim, *sp).values.astype(np.float64)
+        return a.reshape(a.shape[0], -1)
+
+    def g2(n):
+        return ds[n].values.astype(np.float64).ravel()
+    out = fc_derived_core(p, g3('tmpk'), g3('mixr'), g3('hght'), g3('uwin'), g3('vwin'), g2('pres_sfc') / 100.0,
+                          g2('tmpk_2m'), g2('dwpk_2m'), g2('hght_sfc'), g2('uwin_10m'), g2('vwin_10m'),
+                          g2('supercell_right_mover_u'), g2('supercell_right_mover_v'), g2('mu_cape'), g2('mu_cinh'))
+    return tuple(out[n].reshape(shape).astype(np.float32) for n in FC_DERIVED_NAMES)
 
 
 def _parse_idx(idx_text):
@@ -349,28 +604,36 @@ def _decode_grib(msg, want_latlon=False):
         eccodes.codes_release(gid)
 
 
-def _fetch_fields(session, url, idx_text, wanted):
-    """Download just the wanted GRIB messages (HTTP byte ranges). Returns {'VAR:level': bytes}."""
+def _ranges_for(idx_text, wanted, url):
     ranges = _pick_ranges(_parse_idx(idx_text), set(wanted))
-    out = {}
-    for key, (start, end) in ranges.items():
-        hdr = {'Range': f"bytes={start}-{'' if end is None else end}"}
-        r = session.get(url, headers=hdr, timeout=60)
-        r.raise_for_status()
-        out[key] = r.content
-    missing = [w for w in wanted if w not in out]
+    missing = [w for w in wanted if w not in ranges]
     if missing:
         print(f"[hrrr] not in {os.path.basename(url)}: {missing}", flush=True)
-    return out
+    return ranges
+
+
+def _get_range(session, url, start, end):
+    r = session.get(url, headers={'Range': f"bytes={start}-{'' if end is None else end}"}, timeout=90)
+    r.raise_for_status()
+    return r.content
+
+
+def _pack16(arr, sf, off):
+    x = np.round((np.nan_to_num(arr, nan=off) - off) / sf)
+    return np.clip(x, -32767, 32767).astype(np.int16)
 
 
 def download_hrrr_forecast(hour_offset):
-    """(local_path, note). Builds the forecast NetCDF once per valid time / run / forecast hour."""
+    """(local_path, label). Builds the forecast NetCDF once per valid time / run / forecast hour:
+    downloads only the needed GRIB fields, writes them one at a time (low memory), then adds the
+    derived fields (effective layer, lapse rates, etc.) computed from the HRRR soundings."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import h5netcdf
     found = find_hrrr_run(hour_offset)
     if found is None:
         raise RuntimeError(f"No HRRR forecast found yet for {hour_offset:+d}h (checked the last 4 runs on AWS and NOMADS).")
     valid, run, fhr, sfc_url, prs_url, sfc_idx, prs_idx = found
-    local_path = f"hrrrfc_v{valid:%Y%m%d%H}_r{run:%Y%m%d%H}_f{fhr:02d}.nc"
+    local_path = f"hrrrfc2_v{valid:%Y%m%d%H}_r{run:%Y%m%d%H}_f{fhr:02d}.nc"
     label = f"HRRR {run:%H}Z run, F{fhr:02d}"
     state = _shared_state()
     with state['lock']:
@@ -380,65 +643,162 @@ def download_hrrr_forecast(hour_offset):
             return local_path, label
         t0 = time.perf_counter()
         session = _nomads_session()
-        sfc_msgs = _fetch_fields(session, sfc_url, sfc_idx, list(HRRR_SFC_FIELDS.values()))
-        prs_want = [f"{g}:{lev} mb" for lev in HRRR_PRS_LEVELS for g in HRRR_PRS_FIELDS.values()]
-        prs_msgs = _fetch_fields(session, prs_url, prs_idx, prs_want)
-
-        lats = lons = meta0 = None
-        data2d = {}
-        for name, key in HRRR_SFC_FIELDS.items():
-            if key in sfc_msgs:
-                arr, meta = _decode_grib(sfc_msgs.pop(key), want_latlon=lats is None)
-                if lats is None:
-                    lats, lons, meta0 = meta['lats'], meta['lons'], meta
-                data2d[name] = arr
-        if lats is None:
-            raise RuntimeError("HRRR download had none of the surface fields.")
-        data3d = {n: [] for n in HRRR_PRS_FIELDS}
-        for lev in HRRR_PRS_LEVELS:
-            for name, g in HRRR_PRS_FIELDS.items():
-                key = f"{g}:{lev} mb"
-                data3d[name].append(_decode_grib(prs_msgs.pop(key))[0] if key in prs_msgs
-                                    else np.full(lats.shape, np.nan, np.float32))
-        del sfc_msgs, prs_msgs
-
-        # bulk shear: HRRR stores the 0-6 km vector difference; guard in case it comes as a rate (1/s)
-        for k in ('shear_0_6km_u', 'shear_0_6km_v'):
-            if k in data2d and np.nanmax(np.abs(data2d[k])) < 0.5:
-                data2d[k] = data2d[k] * 6000.0
-        if meta0.get('uvRelativeToGrid', 1):
-            lov, lat1 = meta0.get('LoVInDegrees', 262.5), meta0.get('Latin1InDegrees', 38.5)
-            for uk, vk in HRRR_UV_PAIRS:
-                if uk in data2d and vk in data2d:
-                    data2d[uk], data2d[vk] = _rotate_to_earth(data2d[uk], data2d[vk], lons, lov, lat1)
-            for i in range(len(HRRR_PRS_LEVELS)):
-                data3d['uwin'][i], data3d['vwin'][i] = _rotate_to_earth(
-                    data3d['uwin'][i], data3d['vwin'][i], lons, lov, lat1)
-
-        dvars = {n: (('y', 'x'), a) for n, a in data2d.items()}
-        for n, lst in data3d.items():
-            dvars[n] = (('isobaric', 'y', 'x'), np.stack(lst))
-        ds = xr.Dataset(dvars, coords={
-            'latitude': (('y', 'x'), lats.astype(np.float64)), 'longitude': (('y', 'x'), lons.astype(np.float64)),
-            'isobaric': ('isobaric', np.array(HRRR_PRS_LEVELS, dtype=np.float64)),
-            'valid_time': np.datetime64(valid.strftime('%Y-%m-%dT%H:00'))})
-        ds.attrs['hrrr_label'] = label
         tmp_path = local_path + '.part'
-        ds.to_netcdf(tmp_path, engine='h5netcdf',
-                     encoding={n: {'zlib': True, 'complevel': 1} for n in dvars})
-        os.replace(tmp_path, local_path)
-        del ds, dvars, data2d, data3d
-        _release_freed_memory()
-        print(f"[hrrr] built {local_path} ({label}) in {time.perf_counter() - t0:.0f}s", flush=True)
+        sfc_r = _ranges_for(sfc_idx, list(HRRR_SFC_FIELDS.values()), sfc_url)
+        prs_want = [f"{g}:{lev} mb" for lev in HRRR_PRS_LEVELS for g in HRRR_PRS_FIELDS.values()]
+        prs_r = _ranges_for(prs_idx, prs_want, prs_url)
+        # surface pressure 2 h earlier from the same run, for the 2-hr pressure change map
+        # same run F(fhr-2) when possible; for F01 the earlier valid time is the previous run's F00
+        target = valid - timedelta(hours=2)
+        p_run, p_f = (run, fhr - 2) if target >= run else (target, 0)
+        prev_url = next((t.format(kind='sfc', d=p_run.strftime('%Y%m%d'), h=p_run.hour, f=p_f)
+                         for t in HRRR_URLS if t.split('/')[2] in sfc_url), None)
+        prev_idx = _hrrr_idx(prev_url) if prev_url else None
+        prev_r = _ranges_for(prev_idx, ['PRES:surface'], prev_url) if prev_idx else {}
 
-        old = sorted(glob.glob("hrrrfc_*.nc"), key=os.path.getmtime, reverse=True)
-        for f in old[4:]:   # keep the newest 4 forecast files
+        jobs = [('sfc', k, sfc_url, se) for k, se in sfc_r.items()] + \
+               [('prs', k, prs_url, se) for k, se in prs_r.items()] + \
+               [('prev', k, prev_url, se) for k, se in prev_r.items()]
+        sfc_key_to_name = {v: k for k, v in HRRR_SFC_FIELDS.items()}
+        prs_key = {f"{g}:{lev} mb": (name, i) for i, lev in enumerate(HRRR_PRS_LEVELS)
+                   for name, g in HRRR_PRS_FIELDS.items()}
+        CH2 = (265, 300)
+        ok3 = {n: np.zeros(len(HRRR_PRS_LEVELS), bool) for n in HRRR_PRS_FIELDS}
+        try:
+            with h5netcdf.File(tmp_path, 'w') as f, ThreadPoolExecutor(max_workers=8) as pool:
+                futs = {pool.submit(_get_range, session, url, *se): (kind, key) for kind, key, url, se in jobs}
+                grid_ready = False
+                meta0 = {}
+                sfc_pending, uv_pending = {}, {}
+
+                def _init_grid(lats, lons, meta):
+                    ny, nx = lats.shape
+                    f.dimensions = {'isobaric': len(HRRR_PRS_LEVELS), 'y': ny, 'x': nx}
+                    f.create_variable('isobaric', ('isobaric',), 'f8',
+                                      data=np.array(HRRR_PRS_LEVELS, dtype=np.float64)).attrs['units'] = 'hPa'
+                    f.create_variable('latitude', ('y', 'x'), 'f8', data=lats, chunks=CH2,
+                                      compression='gzip', compression_opts=1)
+                    f.create_variable('longitude', ('y', 'x'), 'f8', data=lons, chunks=CH2,
+                                      compression='gzip', compression_opts=1)
+                    vt = f.create_variable('valid_time', (), 'i8',
+                                           data=np.int64((valid - datetime(1970, 1, 1)).total_seconds() // 3600))
+                    vt.attrs['units'] = 'hours since 1970-01-01 00:00:00'
+                    vt.attrs['calendar'] = 'standard'
+                    for name in HRRR_PRS_FIELDS:
+                        v = f.create_variable(name, ('isobaric', 'y', 'x'), 'i2', chunks=(1,) + CH2,
+                                              compression='gzip', compression_opts=1)
+                        v.attrs['scale_factor'] = np.float32(_PACK[name][0])
+                        v.attrs['add_offset'] = np.float32(_PACK[name][1])
+                        v.attrs['units'] = _UNITS[name]
+                        v.attrs['coordinates'] = 'latitude longitude valid_time'
+                    f.attrs['hrrr_label'] = label
+                    meta0.update(meta)
+                    meta0['lons'] = lons
+
+                def _put2d(name, arr):
+                    v = f.create_variable(name, ('y', 'x'), 'f4', data=arr.astype(np.float32), chunks=CH2,
+                                          compression='gzip', compression_opts=1)
+                    v.attrs['coordinates'] = 'latitude longitude valid_time'
+
+                def _rot(u, v):
+                    # HRRR winds are always relative to its Lambert grid (NCEP), so always rotate
+                    return _rotate_to_earth(u, v, meta0['lons'], meta0.get('LoVInDegrees', 262.5),
+                                            meta0.get('Latin1InDegrees', 38.5))
+
+                for fut in as_completed(futs):
+                    kind, key = futs[fut]
+                    msg = fut.result()
+                    arr, meta = _decode_grib(msg, want_latlon=not grid_ready)
+                    del msg
+                    if not grid_ready:
+                        _init_grid(meta['lats'], meta['lons'], meta)
+                        grid_ready = True
+                    if kind == 'prev':
+                        _put2d('pres_sfc_2h_ago', arr)
+                    elif kind == 'sfc':
+                        sfc_pending[sfc_key_to_name[key]] = arr
+                    else:
+                        name, i = prs_key[key]
+                        if name in ('uwin', 'vwin'):
+                            uv_pending.setdefault(i, {})[name] = arr
+                            if len(uv_pending[i]) == 2:
+                                u, v = _rot(uv_pending[i]['uwin'], uv_pending[i]['vwin'])
+                                f.variables['uwin'][i, :, :] = _pack16(u, *_PACK['uwin'])
+                                f.variables['vwin'][i, :, :] = _pack16(v, *_PACK['vwin'])
+                                ok3['uwin'][i] = ok3['vwin'][i] = True
+                                del uv_pending[i]
+                        else:
+                            if name == 'mixr':
+                                arr = arr / np.maximum(1.0 - arr, 1e-6)   # specific humidity -> mixing ratio
+                            f.variables[name][i, :, :] = _pack16(arr, *_PACK[name])
+                            ok3[name][i] = True
+                    # write 2D fields as soon as each (u, v) pair is complete
+                    for uk, vk in HRRR_UV_PAIRS:
+                        if uk in sfc_pending and vk in sfc_pending:
+                            u, v = _rot(sfc_pending.pop(uk), sfc_pending.pop(vk))
+                            _put2d(uk, u); _put2d(vk, v)
+                    for name in [n for n in sfc_pending if not any(n in pr for pr in HRRR_UV_PAIRS)]:
+                        arr2 = sfc_pending.pop(name)
+                        _put2d(name, arr2)
+                if not grid_ready:
+                    raise RuntimeError("HRRR download returned no fields.")
+                for n, got in ok3.items():
+                    if not got.all():
+                        print(f"[hrrr] {n}: {int((~got).sum())} levels missing", flush=True)
+                # DCAPE is computed from the soundings on demand when this is all zeros
+                _put2d('dcape', np.zeros(meta0['lons'].shape, np.float32))
+            print(f"[hrrr] downloaded {len(jobs)} fields for {label} in {time.perf_counter() - t0:.0f}s", flush=True)
+
+            # derived fields from the soundings (strip by strip), appended to the file
+            t1 = time.perf_counter()
+            with xr.open_dataset(tmp_path, engine='h5netcdf', cache=False) as dsr:
+                derived = _in_strips(_fc_derived_strip, dsr, 'isobaric')
+            with h5netcdf.File(tmp_path, 'a') as f:
+                for name, arr in zip(FC_DERIVED_NAMES, derived):
+                    v = f.create_variable(name, ('y', 'x'), 'f4', data=arr, chunks=CH2,
+                                          compression='gzip', compression_opts=1)
+                    v.attrs['coordinates'] = 'latitude longitude valid_time'
+            del derived
+            print(f"[hrrr] derived fields for {label} in {time.perf_counter() - t1:.0f}s", flush=True)
+            os.replace(tmp_path, local_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            _release_freed_memory()
+
+        old = sorted(glob.glob("hrrrfc*_*.nc"), key=os.path.getmtime, reverse=True)
+        for fpath in old[4:]:   # keep the newest 4 forecast files
             try:
-                os.remove(f)
+                os.remove(fpath)
             except OSError:
                 pass
     return local_path, label
 
+
+def start_forecast_prebuild():
+    """After someone opens a forward hour, build the other forward hours in the background, one at a time."""
+    try:
+        key = _analysis_time()
+    except Exception:
+        return
+    state = _shared_state()
+    with state['lock']:
+        done = state.setdefault('fc_prebuilt', set())
+        if key in done:
+            return
+        done.add(key)
+
+    def _worker():
+        for off in range(1, MAX_FWD_HOURS + 1):
+            try:
+                download_hrrr_forecast(off)
+            except Exception as e:
+                print(f"[hrrr] prebuild +{off}h failed: {e}", flush=True)
+
+    threading.Thread(target=_worker, daemon=True, name='prefetch-hrrr').start()
 
 def start_background_prefetch(parameter, wfo, show_cwa=True):
     """After the current map is on screen: download the previous 6 hours (once per file) and
@@ -3564,10 +3924,14 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
         mslp, psfc_now = data
         sig = _sigma_pts(cfg, wfo)
         p_s = _smooth(_crop(mslp), sig * 1.5)[::skip_fill, ::skip_fill]
-        prev_path = file_hours_before(file_path, cfg.get('hours_back', 2))
-        if prev_path is not None:
-            ds_prev = get_domain_dataset_and_grid(prev_path, wfo)[0]
-            dp = psfc_now - ds_prev['pres_sfc'].values * 0.01
+        if 'pres_sfc_2h_ago' in ds_active.data_vars:      # HRRR forecast file: same run, 2 h earlier
+            prev_p = ds_active['pres_sfc_2h_ago'].values * 0.01
+        else:
+            prev_path = file_hours_before(file_path, cfg.get('hours_back', 2))
+            prev_p = (get_domain_dataset_and_grid(prev_path, wfo)[0]['pres_sfc'].values * 0.01
+                      if prev_path is not None else None)
+        if prev_p is not None:
+            dp = psfc_now - prev_p
             dp_sub = _smooth(_crop(dp), sig)[::skip_fill, ::skip_fill]
             pos = np.arange(0, 21, 1); neg = np.arange(-20, 0, 1)
             cs_pos = ax.contour(x_sub, y_sub, dp_sub, levels=pos, colors='#fc0204', linewidths=0.8, zorder=2.5)
@@ -3618,7 +3982,7 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
 
     fc_label = ds_active.attrs.get('hrrr_label') if hasattr(ds_active, 'attrs') else None
     if fc_label:
-        title_note += FORECAST_PARAMS.get(parameter, '')
+        title_note += FORECAST_NOTES.get(parameter, '')
     ax.set_title(
         (f"HRRR Forecast: {cfg['title']}{title_note}\nDomain: {wfo}  |  {fc_label}  |  Valid: {run_time}"
          if fc_label else
@@ -3814,14 +4178,10 @@ def show_map_fit_to_screen(png_bytes):
 def _render_dashboard():
     try:
         if hour_offset > 0:
-            if param_sel not in FORECAST_PARAMS:
-                st.info(f"Forecast hours (+1 to +{MAX_FWD_HOURS}h, from the raw HRRR) are in testing and only "
-                        "available for: " + "; ".join(FORECAST_PARAMS) + ". Move the slider to Latest or "
-                        "earlier to see this map.")
-                return
             _, _, checked_epoch_ms, checked_utc_str = download_sfcoa(0)
-            with st.spinner(f"Getting the HRRR forecast for {hour_offset:+d}h (first time takes ~1 min)..."):
+            with st.spinner(f"Getting the HRRR forecast for {hour_offset:+d}h (first time for each hour takes ~1-3 min)..."):
                 nc_file, fc_label = download_hrrr_forecast(hour_offset)
+            start_forecast_prebuild()
             render_green_status_banner(os.path.basename(nc_file), hour_offset, checked_epoch_ms, checked_utc_str)
             st.caption(f"Raw HRRR forecast ({fc_label}), not an SFCOA analysis: no surface-observation "
                        "correction, so expect differences from the analysis hours.")
