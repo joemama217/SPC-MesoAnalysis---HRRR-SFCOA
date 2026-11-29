@@ -213,14 +213,14 @@ def file_hours_before(file_path, hours):
     return None
 
 
-def start_background_prefetch(parameter, wfo):
+def start_background_prefetch(parameter, wfo, show_cwa=True):
     """After the current map is on screen: download the previous 6 hours (once per file) and
     pre-render the current parameter/sector for each, so moving the slider is instant."""
     try:
         runs, _, _ = list_available_runs()
     except Exception:
         return
-    job_key = (runs[0][1], parameter, wfo)  # newest file + what the user is looking at
+    job_key = (runs[0][1], parameter, wfo, show_cwa)  # newest file + what the user is looking at
     state = _shared_state()
     with state['lock']:
         if job_key in state['prefetched']:
@@ -233,7 +233,7 @@ def start_background_prefetch(parameter, wfo):
                 path = fetch_run_file(date_str, fname)
                 # MEMORY: pre-draw only sector views; a Full CONUS map is drawn when someone asks for it
                 if wfo != 'Full CONUS':
-                    render_map_png(path, parameter, wfo)  # warms the shared map cache
+                    render_map_png(path, parameter, wfo, show_cwa)  # warms the shared map cache
             except Exception:
                 continue
 
@@ -241,11 +241,106 @@ def start_background_prefetch(parameter, wfo):
 
 
 # --- CACHING GEOMETRIES & PRE-PROJECTED COORDINATES ---
+# --- Regional sectors: whole states only, so no state is ever cut off. Edit the state lists freely. ---
+REGIONS = {
+    'Northwest':             ['WA', 'OR', 'ID', 'MT', 'WY'],
+    'Southwest':             ['CA', 'NV', 'UT', 'AZ', 'CO', 'NM'],
+    'Northern Plains':       ['ND', 'SD', 'NE', 'MN', 'IA'],
+    'Southern Plains':       ['KS', 'OK', 'TX'],
+    'Great Lakes / Midwest': ['WI', 'MI', 'IL', 'IN', 'OH', 'MO', 'KY'],
+    'Southeast':             ['AR', 'LA', 'MS', 'AL', 'TN', 'GA', 'FL', 'SC', 'NC'],
+    'Northeast':             ['PA', 'NY', 'NJ', 'DE', 'MD', 'VA', 'WV', 'CT', 'RI', 'MA', 'VT', 'NH', 'ME'],
+}
+# Lon/lat bounds of each state (whole state incl. islands near shore); a region's map covers all its states + 1 deg
+STATE_BOUNDS = {
+    'WA': (-124.8, -116.9, 45.5, 49.0), 'OR': (-124.6, -116.4, 41.9, 46.3), 'ID': (-117.3, -111.0, 41.9, 49.0),
+    'MT': (-116.1, -104.0, 44.3, 49.0), 'WY': (-111.1, -104.0, 40.9, 45.0), 'CA': (-124.5, -114.1, 32.5, 42.0),
+    'NV': (-120.0, -114.0, 35.0, 42.0), 'UT': (-114.1, -109.0, 36.9, 42.0), 'AZ': (-114.9, -109.0, 31.3, 37.0),
+    'CO': (-109.1, -102.0, 36.9, 41.0), 'NM': (-109.1, -103.0, 31.3, 37.0), 'ND': (-104.1, -96.5, 45.9, 49.0),
+    'SD': (-104.1, -96.4, 42.5, 45.9), 'NE': (-104.1, -95.3, 40.0, 43.0), 'MN': (-97.3, -89.5, 43.5, 49.4),
+    'IA': (-96.7, -90.1, 40.4, 43.5), 'KS': (-102.1, -94.6, 36.9, 40.0), 'OK': (-103.0, -94.4, 33.6, 37.0),
+    'TX': (-106.7, -93.5, 25.8, 36.5), 'WI': (-92.9, -86.2, 42.5, 47.1), 'MI': (-90.4, -82.4, 41.7, 48.3),
+    'IL': (-91.5, -87.0, 36.9, 42.5), 'IN': (-88.1, -84.8, 37.8, 41.8), 'OH': (-84.8, -80.5, 38.4, 42.0),
+    'MO': (-95.8, -89.1, 36.0, 40.6), 'KY': (-89.6, -81.9, 36.5, 39.2), 'AR': (-94.6, -89.6, 33.0, 36.5),
+    'LA': (-94.1, -88.8, 28.9, 33.0), 'MS': (-91.7, -88.1, 30.1, 35.0), 'AL': (-88.5, -84.9, 30.1, 35.0),
+    'TN': (-90.3, -81.6, 35.0, 36.7), 'GA': (-85.6, -80.8, 30.4, 35.0), 'FL': (-87.7, -80.0, 24.5, 31.0),
+    'SC': (-83.4, -78.5, 32.0, 35.2), 'NC': (-84.4, -75.4, 33.8, 36.6), 'PA': (-80.6, -74.7, 39.7, 42.3),
+    'NY': (-79.8, -71.8, 40.5, 45.0), 'NJ': (-75.6, -73.9, 38.9, 41.4), 'DE': (-75.8, -75.0, 38.4, 39.9),
+    'MD': (-79.5, -75.0, 37.9, 39.7), 'VA': (-83.7, -75.2, 36.5, 39.5), 'WV': (-82.7, -77.7, 37.2, 40.6),
+    'CT': (-73.7, -71.8, 40.9, 42.1), 'RI': (-71.9, -71.1, 41.1, 42.0), 'MA': (-73.5, -69.9, 41.2, 42.9),
+    'VT': (-73.5, -71.5, 42.7, 45.0), 'NH': (-72.6, -70.6, 42.7, 45.3), 'ME': (-71.1, -66.9, 43.0, 47.5),
+}
+REGION_PAD_DEG = 1.0
+
+
+def region_label(name):
+    return f"Region: {name} ({' '.join(REGIONS[name])})"
+
+
+def region_extent(name):
+    b = [STATE_BOUNDS[s] for s in REGIONS[name]]
+    return [min(x[0] for x in b) - REGION_PAD_DEG, max(x[1] for x in b) + REGION_PAD_DEG,
+            min(x[2] for x in b) - REGION_PAD_DEG, max(x[3] for x in b) + REGION_PAD_DEG]
+
+
+def is_region(wfo):
+    return isinstance(wfo, str) and wfo.startswith('Region: ')
+
+
+REGION_OF_STATE = {}
+for _rname, _states in REGIONS.items():
+    for _s in _states:
+        REGION_OF_STATE.setdefault(_s, _rname)
+
+
+def _state_from_attrs(attrs):
+    """2-letter state of an office from the CWA shapefile record (field names vary between versions)."""
+    for k in ('ST', 'STATE', 'State'):
+        v = str(attrs.get(k) or '').strip().upper()
+        if len(v) == 2 and v in STATE_BOUNDS:
+            return v
+    for k in ('CITYSTATE', 'NAME', 'CITY'):
+        v = str(attrs.get(k) or '')
+        if ',' in v:
+            st = v.rsplit(',', 1)[1].strip().upper()[:2]
+            if st in STATE_BOUNDS:
+                return st
+    return None
+
+
+def region_for_wfo(wfo):
+    """Region label to zoom out to from an office view."""
+    st = _WFO_STATE.get(wfo)
+    if st is None and '(' in wfo and ',' in wfo:
+        st = wfo.rsplit(',', 1)[1].strip(' )').upper()[:2]
+    if st in REGION_OF_STATE:
+        return region_label(REGION_OF_STATE[st])
+    # fallback: the state containing the middle of the office's area
+    box = WFO_DOMAINS.get(wfo)
+    if not box:
+        return None
+    try:
+        geoms = _CWA_BY_DOMAIN.get(wfo)
+        c = geoms[0].centroid
+        cx, cy = c.x, c.y
+    except Exception:
+        cx, cy = 0.5 * (box[0] + box[1]), 0.5 * (box[2] + box[3])
+    # among state boxes containing the point, pick the one it sits deepest inside (boxes overlap at borders)
+    hits = [(min(cx - b[0], b[1] - cx, cy - b[2], b[3] - cy), s) for s, b in STATE_BOUNDS.items()
+            if b[0] <= cx <= b[1] and b[2] <= cy <= b[3]]
+    if not hits:
+        return None
+    return region_label(REGION_OF_STATE[max(hits)[1]])
+
+
 @st.cache_resource
 def load_geometries():
     domains = {'Full CONUS': [-126.0, -66.0, 23.0, 50.0]}
+    for _rname in REGIONS:
+        domains[region_label(_rname)] = region_extent(_rname)
     cwa_geoms = None
     by_domain = {}   # dropdown name -> that office's own outline(s)
+    wfo_state = {}   # dropdown name -> office's 2-letter state
     try:
         cwa_shapefile = "https://www.weather.gov/source/gis/Shapefiles/WSOM/w_18mr25.zip"
         reader = Reader(cwa_shapefile)
@@ -255,7 +350,11 @@ def load_geometries():
         for rec in records:
             wfo_id = rec.attributes.get('WFO', '').strip()
             if wfo_id:
-                by_domain.setdefault(f"{wfo_id} ({rec.attributes.get('NAME', 'WFO')})", []).append(rec.geometry)
+                _key = f"{wfo_id} ({rec.attributes.get('NAME', 'WFO')})"
+                by_domain.setdefault(_key, []).append(rec.geometry)
+                _st = _state_from_attrs(rec.attributes)
+                if _st:
+                    wfo_state.setdefault(_key, _st)
                 bounds = rec.geometry.bounds
                 if len(bounds) == 4:
                     parsed[f"{wfo_id} ({rec.attributes.get('NAME', 'WFO')})"] = [
@@ -272,10 +371,10 @@ def load_geometries():
             'LKN (Elko, NV)': [-120.0, -113.5, 38.0, 42.5],
             'VEG (Las Vegas, NV)': [-119.0, -112.5, 34.0, 39.0]
         })
-    return domains, cwa_geoms, by_domain
+    return domains, cwa_geoms, by_domain, wfo_state
 
 
-WFO_DOMAINS, _CWA_GEOMETRY_CACHE, _CWA_BY_DOMAIN = load_geometries()
+WFO_DOMAINS, _CWA_GEOMETRY_CACHE, _CWA_BY_DOMAIN, _WFO_STATE = load_geometries()
 
 # --- Extra base-map layers: U.S. counties (Census cartographic boundaries) and two lakes ---
 _NON_CONUS_STATEFP = {'02', '15', '60', '66', '69', '72', '78'}   # AK, HI, territories
@@ -2559,6 +2658,8 @@ def _sigma_pts(cfg, wfo):
     km = cfg.get('smooth_sigma_km', 0.0)
     if wfo == 'Full CONUS':
         km = cfg.get('smooth_sigma_km_conus', km)
+    elif is_region(wfo):   # regional view: halfway between WFO and CONUS smoothing
+        km = 0.5 * (km + cfg.get('smooth_sigma_km_conus', km))
     return float(km) / HRRR_DX_KM
 
 
@@ -2619,7 +2720,7 @@ def _draw_sfc_barbs(ax, cfg, ds_active, _crop, lons_c, lats_c, skip_barb, barb_l
 # --- CACHED FAST PNG RENDERER (Native Lambert Conformal Grid + Spatial Crop) ---
 # SPEEDUP: no ttl. The file path is already part of the cache key, so a new NOMADS cycle gets
 # new maps automatically; the old ttl=300 threw away every finished map every 5 minutes.
-def _draw_map_png(file_path, parameter, wfo='Full CONUS'):
+def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
     from matplotlib.colors import LinearSegmentedColormap
 
     ds_active, lons, lats, x_proj, y_proj = get_domain_dataset_and_grid(file_path, wfo)
@@ -2647,8 +2748,8 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS'):
             c0, c1 = max(0, cols.min() - 2), min(nx, cols.max() + 3)
         else:
             r0, r1, c0, c1 = 0, ny, 0, nx
-        skip_fill = 1
-        skip_barb = max(6, int(min(r1 - r0, c1 - c0) / 14))
+        skip_fill = 2 if is_region(wfo) else 1
+        skip_barb = max(6, int(min(r1 - r0, c1 - c0) / (20 if is_region(wfo) else 14)))
 
     barb_len = BARB_LENGTH_CONUS if wfo == 'Full CONUS' else BARB_LENGTH
 
@@ -2683,14 +2784,14 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS'):
         ax.add_geometries(lakes, ccrs.PlateCarree(), edgecolor=STATE_LINE_COLOR, facecolor='none',
                           linewidth=STATE_LINE_WIDTH, zorder=STATE_ZORDER)
     # U.S. counties: lightest gray, thinnest line, underneath everything else on the base map
-    counties = load_county_geometries('20m' if wfo == 'Full CONUS' else '5m')
+    counties = load_county_geometries('20m' if (wfo == 'Full CONUS' or is_region(wfo)) else '5m')
     if wfo != 'Full CONUS':
         counties = _near(counties, lon_min, lon_max, lat_min, lat_max)
     if counties:
         ax.add_geometries(counties, ccrs.PlateCarree(), edgecolor=COUNTY_LINE_COLOR, facecolor='none',
                           linewidth=COUNTY_LINE_WIDTH, zorder=COUNTY_ZORDER)
 
-    if _CWA_GEOMETRY_CACHE is not None:
+    if show_cwa and _CWA_GEOMETRY_CACHE is not None:
         if wfo == 'Full CONUS':
             geoms_to_draw = _CWA_GEOMETRY_CACHE
         else:
@@ -3316,10 +3417,10 @@ def _release_freed_memory():
 
 
 @st.cache_data(max_entries=64, show_spinner=False)
-def render_map_png(file_path, parameter, wfo='Full CONUS'):
+def render_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
     with _shared_state()['render_slots']:
         try:
-            return _draw_map_png(file_path, parameter, wfo)
+            return _draw_map_png(file_path, parameter, wfo, show_cwa)
         finally:
             _release_freed_memory()
 
@@ -3392,6 +3493,18 @@ with col2:
     param_sel = st.selectbox("Parameter", MENU_TREE[menu_sel], key="spc_param_sel")
 with col3:
     wfo_sel = st.selectbox("Sector / WFO", list(WFO_DOMAINS.keys()), key="spc_wfo_sel")
+    _zoom_target = None if (wfo_sel == 'Full CONUS' or is_region(wfo_sel)) else region_for_wfo(wfo_sel)
+
+    def _zoom_out(target):
+        st.session_state['spc_wfo_sel'] = target
+
+    t_col, z_col = st.columns([1, 1])
+    with t_col:
+        show_cwa = st.toggle("Show CWA boundaries", value=True, key="spc_show_cwa")
+    with z_col:
+        if _zoom_target:
+            st.button("Zoom out to region", on_click=_zoom_out, args=(_zoom_target,),
+                      help=_zoom_target.replace('Region: ', ''), width='stretch')
 
 
 def _offset_label(off):
@@ -3465,11 +3578,11 @@ def _render_dashboard():
             st.info(offset_note)
 
         with st.spinner(f"Rendering {param_sel} ({wfo_sel})..."):
-            png_bytes = render_map_png(nc_file, param_sel, wfo_sel)
+            png_bytes = render_map_png(nc_file, param_sel, wfo_sel, show_cwa)
         show_map_fit_to_screen(png_bytes)
 
         # Now that the user has a map, get the older hours ready in the background
-        start_background_prefetch(param_sel, wfo_sel)
+        start_background_prefetch(param_sel, wfo_sel, show_cwa)
         memory_readout()
 
     except Exception as e:
