@@ -213,6 +213,233 @@ def file_hours_before(file_path, hours):
     return None
 
 
+# =====================================================================================
+# HRRR FORECAST HOURS (+1..+3h) - PILOT
+# SFCOA has no forecast files, so forward hours use the raw HRRR forecast. Only the fields the pilot
+# maps need are downloaded (byte ranges from the GRIB .idx file), converted once into a small NetCDF
+# with the same variable names as the SFCOA files, and then drawn by the normal map code.
+# =====================================================================================
+MAX_FWD_HOURS = 3
+HRRR_URLS = [   # AWS first (no rate limits), NOMADS as backup
+    "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{d}/conus/hrrr.t{h:02d}z.wrf{kind}f{f:02d}.grib2",
+    "https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/hrrr.{d}/conus/hrrr.t{h:02d}z.wrf{kind}f{f:02d}.grib2",
+]
+# maps available on forecast hours -> note added to the title
+FORECAST_PARAMS = {
+    'Surface Temp, Dewpoint, and PMSL': '',
+    'Surface-Based CAPE & CIN': '',
+    '100mb Mixed-Layer CAPE & CIN': ' [HRRR 90mb mixed layer]',
+    'Surface - 6km Shear (kt)': '',
+    'Sfc-1km SRH & Inflow Base': '',
+    'Sfc-3km SRH': '',
+    '850mb Wind Speed (kt)': '',
+    '500mb Wind Speed (kt)': '',
+}
+# SFCOA variable name -> HRRR "VAR:level" in the sfc file
+HRRR_SFC_FIELDS = {
+    'tmpk_2m': 'TMP:2 m above ground', 'dwpk_2m': 'DPT:2 m above ground',
+    'uwin_10m': 'UGRD:10 m above ground', 'vwin_10m': 'VGRD:10 m above ground',
+    'pres_msl': 'MSLMA:mean sea level', 'pres_sfc': 'PRES:surface',
+    'sb_cape': 'CAPE:surface', 'sb_cinh': 'CIN:surface',
+    'ml_cape': 'CAPE:90-0 mb above ground', 'ml_cinh': 'CIN:90-0 mb above ground',
+    'srh_0_1km': 'HLCY:1000-0 m above ground', 'srh_0_3km': 'HLCY:3000-0 m above ground',
+    'shear_0_6km_u': 'VUCSH:0-6000 m above ground', 'shear_0_6km_v': 'VVCSH:0-6000 m above ground',
+    'supercell_right_mover_u': 'USTM:0-6000 m above ground', 'supercell_right_mover_v': 'VSTM:0-6000 m above ground',
+}
+HRRR_PRS_LEVELS = [850, 500]
+HRRR_PRS_FIELDS = {'hght': 'HGT', 'tmpk': 'TMP', 'uwin': 'UGRD', 'vwin': 'VGRD'}
+# (u, v) pairs to turn from HRRR grid-relative into earth-relative
+HRRR_UV_PAIRS = [('uwin_10m', 'vwin_10m'), ('shear_0_6km_u', 'shear_0_6km_v'),
+                 ('supercell_right_mover_u', 'supercell_right_mover_v')]
+
+
+def _parse_idx(idx_text):
+    """GRIB .idx -> list of (start_byte, end_byte_or_None, 'VAR:level', time_text)."""
+    rows = []
+    for line in idx_text.strip().splitlines():
+        parts = line.split(':')
+        if len(parts) < 6:
+            continue
+        try:
+            rows.append([int(parts[1]), None, f"{parts[3]}:{parts[4]}", parts[5]])
+        except ValueError:
+            continue
+    for i in range(len(rows) - 1):
+        rows[i][1] = rows[i + 1][0] - 1
+    return [tuple(r) for r in rows]
+
+
+def _pick_ranges(rows, wanted):
+    """For each wanted 'VAR:level', the byte range of the instantaneous field (skips max/min/ave/acc)."""
+    out = {}
+    for start, end, key, ttxt in rows:
+        if key not in wanted:
+            continue
+        instant = not any(w in ttxt for w in ('max', 'min', 'ave', 'acc'))
+        if key not in out or (instant and not out[key][2]):
+            out[key] = (start, end, instant)
+    return {k: (s, e) for k, (s, e, _) in out.items()}
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _hrrr_idx(url):
+    try:
+        r = requests.get(url + '.idx', timeout=15)
+        return r.text if r.status_code == 200 and ':' in r.text else None
+    except Exception:
+        return None
+
+
+def _analysis_time():
+    runs, _, _ = list_available_runs()
+    date_str, _, cyc, _ = runs[0]
+    return datetime.strptime(date_str + cyc, "%Y%m%d%H")
+
+
+def find_hrrr_run(hour_offset):
+    """Newest HRRR run with a forecast valid at (latest analysis + hour_offset).
+    Returns (valid, run, fhr, sfc_url, prs_url, sfc_idx, prs_idx) or None."""
+    valid = _analysis_time() + timedelta(hours=hour_offset)
+    for back in range(0, 4):
+        run = _analysis_time() - timedelta(hours=back)
+        fhr = int((valid - run).total_seconds() // 3600)
+        if fhr < 1 or fhr > 18:
+            continue
+        for tmpl in HRRR_URLS:
+            kw = dict(d=run.strftime('%Y%m%d'), h=run.hour, f=fhr)
+            sfc_url, prs_url = tmpl.format(kind='sfc', **kw), tmpl.format(kind='prs', **kw)
+            sfc_idx = _hrrr_idx(sfc_url)
+            prs_idx = _hrrr_idx(prs_url) if sfc_idx else None
+            if sfc_idx and prs_idx:
+                return valid, run, fhr, sfc_url, prs_url, sfc_idx, prs_idx
+    return None
+
+
+def _rotate_to_earth(u, v, lons, lov, latin1):
+    """HRRR winds are relative to the Lambert grid; turn them to true east/north components."""
+    n = np.sin(np.deg2rad(latin1))
+    ang = np.deg2rad(n * (((lons - lov + 180.0) % 360.0) - 180.0))
+    c, s = np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
+    return c * u + s * v, -s * u + c * v
+
+
+def _decode_grib(msg, want_latlon=False):
+    import eccodes   # imported here so the rest of the app still runs if it is missing
+    gid = eccodes.codes_new_from_message(msg)
+    try:
+        ni, nj = eccodes.codes_get(gid, 'Ni'), eccodes.codes_get(gid, 'Nj')
+        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float32)
+        try:
+            if eccodes.codes_get(gid, 'bitmapPresent'):
+                vals[vals == np.float32(eccodes.codes_get(gid, 'missingValue'))] = np.nan
+        except Exception:
+            pass
+        meta = {}
+        for k in ('uvRelativeToGrid', 'LoVInDegrees', 'Latin1InDegrees'):
+            try:
+                meta[k] = eccodes.codes_get(gid, k)
+            except Exception:
+                pass
+        if want_latlon:
+            meta['lats'] = np.asarray(eccodes.codes_get_array(gid, 'latitudes')).reshape(nj, ni)
+            lo = np.asarray(eccodes.codes_get_array(gid, 'longitudes')).reshape(nj, ni)
+            meta['lons'] = np.where(lo > 180.0, lo - 360.0, lo)
+        return vals.reshape(nj, ni), meta
+    finally:
+        eccodes.codes_release(gid)
+
+
+def _fetch_fields(session, url, idx_text, wanted):
+    """Download just the wanted GRIB messages (HTTP byte ranges). Returns {'VAR:level': bytes}."""
+    ranges = _pick_ranges(_parse_idx(idx_text), set(wanted))
+    out = {}
+    for key, (start, end) in ranges.items():
+        hdr = {'Range': f"bytes={start}-{'' if end is None else end}"}
+        r = session.get(url, headers=hdr, timeout=60)
+        r.raise_for_status()
+        out[key] = r.content
+    missing = [w for w in wanted if w not in out]
+    if missing:
+        print(f"[hrrr] not in {os.path.basename(url)}: {missing}", flush=True)
+    return out
+
+
+def download_hrrr_forecast(hour_offset):
+    """(local_path, note). Builds the forecast NetCDF once per valid time / run / forecast hour."""
+    found = find_hrrr_run(hour_offset)
+    if found is None:
+        raise RuntimeError(f"No HRRR forecast found yet for {hour_offset:+d}h (checked the last 4 runs on AWS and NOMADS).")
+    valid, run, fhr, sfc_url, prs_url, sfc_idx, prs_idx = found
+    local_path = f"hrrrfc_v{valid:%Y%m%d%H}_r{run:%Y%m%d%H}_f{fhr:02d}.nc"
+    label = f"HRRR {run:%H}Z run, F{fhr:02d}"
+    state = _shared_state()
+    with state['lock']:
+        flock = state['file_locks'].setdefault(local_path, threading.Lock())
+    with flock:
+        if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+            return local_path, label
+        t0 = time.perf_counter()
+        session = _nomads_session()
+        sfc_msgs = _fetch_fields(session, sfc_url, sfc_idx, list(HRRR_SFC_FIELDS.values()))
+        prs_want = [f"{g}:{lev} mb" for lev in HRRR_PRS_LEVELS for g in HRRR_PRS_FIELDS.values()]
+        prs_msgs = _fetch_fields(session, prs_url, prs_idx, prs_want)
+
+        lats = lons = meta0 = None
+        data2d = {}
+        for name, key in HRRR_SFC_FIELDS.items():
+            if key in sfc_msgs:
+                arr, meta = _decode_grib(sfc_msgs.pop(key), want_latlon=lats is None)
+                if lats is None:
+                    lats, lons, meta0 = meta['lats'], meta['lons'], meta
+                data2d[name] = arr
+        if lats is None:
+            raise RuntimeError("HRRR download had none of the surface fields.")
+        data3d = {n: [] for n in HRRR_PRS_FIELDS}
+        for lev in HRRR_PRS_LEVELS:
+            for name, g in HRRR_PRS_FIELDS.items():
+                key = f"{g}:{lev} mb"
+                data3d[name].append(_decode_grib(prs_msgs.pop(key))[0] if key in prs_msgs
+                                    else np.full(lats.shape, np.nan, np.float32))
+        del sfc_msgs, prs_msgs
+
+        # bulk shear: HRRR stores the 0-6 km vector difference; guard in case it comes as a rate (1/s)
+        for k in ('shear_0_6km_u', 'shear_0_6km_v'):
+            if k in data2d and np.nanmax(np.abs(data2d[k])) < 0.5:
+                data2d[k] = data2d[k] * 6000.0
+        if meta0.get('uvRelativeToGrid', 1):
+            lov, lat1 = meta0.get('LoVInDegrees', 262.5), meta0.get('Latin1InDegrees', 38.5)
+            for uk, vk in HRRR_UV_PAIRS:
+                if uk in data2d and vk in data2d:
+                    data2d[uk], data2d[vk] = _rotate_to_earth(data2d[uk], data2d[vk], lons, lov, lat1)
+            for i in range(len(HRRR_PRS_LEVELS)):
+                data3d['uwin'][i], data3d['vwin'][i] = _rotate_to_earth(
+                    data3d['uwin'][i], data3d['vwin'][i], lons, lov, lat1)
+
+        dvars = {n: (('y', 'x'), a) for n, a in data2d.items()}
+        for n, lst in data3d.items():
+            dvars[n] = (('isobaric', 'y', 'x'), np.stack(lst))
+        ds = xr.Dataset(dvars, coords={
+            'latitude': (('y', 'x'), lats.astype(np.float64)), 'longitude': (('y', 'x'), lons.astype(np.float64)),
+            'isobaric': ('isobaric', np.array(HRRR_PRS_LEVELS, dtype=np.float64)),
+            'valid_time': np.datetime64(valid.strftime('%Y-%m-%dT%H:00'))})
+        ds.attrs['hrrr_label'] = label
+        tmp_path = local_path + '.part'
+        ds.to_netcdf(tmp_path, engine='h5netcdf',
+                     encoding={n: {'zlib': True, 'complevel': 1} for n in dvars})
+        os.replace(tmp_path, local_path)
+        del ds, dvars, data2d, data3d
+        _release_freed_memory()
+        print(f"[hrrr] built {local_path} ({label}) in {time.perf_counter() - t0:.0f}s", flush=True)
+
+        old = sorted(glob.glob("hrrrfc_*.nc"), key=os.path.getmtime, reverse=True)
+        for f in old[4:]:   # keep the newest 4 forecast files
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    return local_path, label
+
+
 def start_background_prefetch(parameter, wfo, show_cwa=True):
     """After the current map is on screen: download the previous 6 hours (once per file) and
     pre-render the current parameter/sector for each, so moving the slider is instant."""
@@ -1512,6 +1739,8 @@ for _n in ('850mb Wind Speed (kt)', '500mb Wind Speed (kt)', '300mb Wind Speed (
 for _n in ('500mb Wind Speed (kt)', '300mb Wind Speed (kt)'):
     _spc_set(_n, conus_barb_thin=1.5)                     # ~1/3 fewer barbs each way on Full CONUS
 _spc_set('300mb Wind Speed (kt)', div_linewidth=0.9, div_smoothing=12)
+# Nov 29: Composite Indices bundle on the same system; 3CAPE contours on the vorticity/3CAPE map
+_spc_set('Sfc Vorticity / Sfc - 3km MLCAPE', cape3_smooth_km=9.0, cape3_smooth_km_conus=24.0)
 # Nov 29: whole Wind Shear bundle on one smoothing system: ~9 km WFO, ~24 km CONUS (halfway on regions)
 for _n in ('Effective Bulk Shear (kt)', 'Surface - 1km Shear (kt)', 'Surface - 3km Shear (kt)',
            'Surface - 6km Shear (kt)', 'Surface - 8km Shear (kt)', 'Effective SRH & Inflow Base',
@@ -3001,16 +3230,9 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
 
     elif cfg['plot_type'] == 'composite_index':
         idx_val, cin_val = data
-        idx_vals = _crop(idx_val)
-        sigma_val = cfg.get('smoothing', 0)
-        if sigma_val > 0:
-            nan_mask = np.isnan(idx_vals)
-            if np.any(nan_mask):
-                idx_vals = ndimage.gaussian_filter(np.where(nan_mask, 0.0, idx_vals), sigma=sigma_val) / np.maximum(
-                    ndimage.gaussian_filter(np.where(nan_mask, 0.0, 1.0), sigma=sigma_val), 1e-8)
-                idx_vals[nan_mask] = np.nan
-            else:
-                idx_vals = ndimage.gaussian_filter(idx_vals, sigma=sigma_val)
+        # Nov 29: km-based smoothing by view (same convention as the Wind Shear bundle); barbs too
+        sig = _sigma_pts(cfg, wfo)
+        idx_vals = _smooth(_crop(idx_val), sig)
         idx_sub = idx_vals[::skip_fill, ::skip_fill]
 
         if cin_val is not None:
@@ -3044,7 +3266,7 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
             ax.clabel(cs_idx, inline=True, fmt='%g', fontsize=CONTOUR_LABEL_SIZE)
 
         if wind_data is not None:
-            u_kt, v_kt = _crop(wind_data[0]), _crop(wind_data[1])
+            u_kt, v_kt = _smooth(_crop(wind_data[0]), sig), _smooth(_crop(wind_data[1]), sig)
             ax.barbs(lons_c[::skip_barb, ::skip_barb], lats_c[::skip_barb, ::skip_barb],
                      u_kt[::skip_barb, ::skip_barb], v_kt[::skip_barb, ::skip_barb],
                      length=barb_len, color=cfg.get('barb_color', 'peru'), linewidth=0.65, transform=ccrs.PlateCarree(), zorder=3)
@@ -3069,7 +3291,9 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
                 ax.contour(x_sub, y_sub, vort_faint, levels=cfg['vort_levels'], colors=cfg['vort_faint_color'],
                            linewidths=cfg.get('vort_faint_linewidth', 0.4), zorder=1.9)
         vort_sub = vort_full[::skip_fill, ::skip_fill]
-        cape_sub = cape_full[::skip_fill, ::skip_fill]
+        # Nov 29: 3CAPE contours smoothed ~9 km WFO / ~24 km CONUS (the CAPE mask above keeps its light smoothing)
+        cape_sub = _smooth(np.nan_to_num(_crop(cape_3km), nan=0.0),
+                           _sigma_pts(cfg, wfo, 'cape3_smooth_km'))[::skip_fill, ::skip_fill]
         cs_vort = ax.contour(x_sub, y_sub, vort_sub, levels=cfg['vort_levels'], colors=cfg.get('vort_color', '#0099ff'), linewidths=cfg.get('vort_linewidth', 1.0), zorder=2)
         ax.clabel(cs_vort, inline=True, fmt='%d', fontsize=CONTOUR_LABEL_SIZE)
         cs_cape3 = ax.contour(x_sub, y_sub, cape_sub, levels=cfg['cape3_levels'],
@@ -3392,8 +3616,13 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS', show_cwa=True):
     else:
         run_time = 'N/A'
 
+    fc_label = ds_active.attrs.get('hrrr_label') if hasattr(ds_active, 'attrs') else None
+    if fc_label:
+        title_note += FORECAST_PARAMS.get(parameter, '')
     ax.set_title(
-        f"SPC Mesoanalysis: {cfg['title']}{title_note}\nDomain: {wfo}  |  Run Time: {run_time}",
+        (f"HRRR Forecast: {cfg['title']}{title_note}\nDomain: {wfo}  |  {fc_label}  |  Valid: {run_time}"
+         if fc_label else
+         f"SPC Mesoanalysis: {cfg['title']}{title_note}\nDomain: {wfo}  |  Run Time: {run_time}"),
         fontsize=11.5, fontweight='bold', pad=10
     )
 
@@ -3483,6 +3712,13 @@ def render_green_status_banner(file_basename, hour_offset, checked_epoch_ms, che
 
 
 # --- TOP CONTROL BAR & TIMELINE SLIDER ---
+for _n in SPC_CATEGORIES.get('Composite Indices', []):   # Nov 29: ~9 km WFO, ~24 km CONUS
+    _spc_set(_n, smooth_sigma_km=9.0, smooth_sigma_km_conus=24.0)
+# Other maps drawn the same way keep their old fixed smoothing (grid points x 3 km)
+for _n, _c in PARAMETERS.items():
+    if _c.get('plot_type') == 'composite_index' and 'smooth_sigma_km' not in _c:
+        _c['smooth_sigma_km'] = float(_c.get('smoothing', 0)) * 3.0
+
 MENU_TREE = {
     cat: [p for p in items if p in PARAMETERS]
     for cat, items in SPC_CATEGORIES.items()
@@ -3514,6 +3750,8 @@ def _offset_label(off):
     """Slider labels show the real cycle time, e.g. '-3h · 16Z' or 'Latest · 19Z'."""
     try:
         runs, _, _ = list_available_runs()
+        if off > 0:
+            return f"+{off}h · {(int(runs[0][2]) + off) % 24:02d}Z (HRRR fcst)"
         cyc = runs[min(-off, len(runs) - 1)][2]
         return f"Latest · {cyc}Z" if off == 0 else f"{off:+d}h · {cyc}Z"
     except Exception:
@@ -3522,10 +3760,10 @@ def _offset_label(off):
 
 s_col1, s_col2 = st.columns([3.2, 0.8])
 with s_col1:
-    # Past analyses only. SFCOA-HRRR has no forecast hours on NOMADS, so +1..+6 had nothing to load.
+    # Past hours: SFCOA analyses. +1..+3h: raw HRRR forecast (pilot, selected maps only).
     hour_offset = st.select_slider(
         "Analysis time",
-        options=list(range(-MAX_PAST_HOURS, 1)),
+        options=list(range(-MAX_PAST_HOURS, MAX_FWD_HOURS + 1)),
         value=0,
         format_func=_offset_label,
         key="spc_hour_slider",
@@ -3575,6 +3813,24 @@ def show_map_fit_to_screen(png_bytes):
 # --- AUTO-POLL FRAGMENT + MAP DISPLAY ---
 def _render_dashboard():
     try:
+        if hour_offset > 0:
+            if param_sel not in FORECAST_PARAMS:
+                st.info(f"Forecast hours (+1 to +{MAX_FWD_HOURS}h, from the raw HRRR) are in testing and only "
+                        "available for: " + "; ".join(FORECAST_PARAMS) + ". Move the slider to Latest or "
+                        "earlier to see this map.")
+                return
+            _, _, checked_epoch_ms, checked_utc_str = download_sfcoa(0)
+            with st.spinner(f"Getting the HRRR forecast for {hour_offset:+d}h (first time takes ~1 min)..."):
+                nc_file, fc_label = download_hrrr_forecast(hour_offset)
+            render_green_status_banner(os.path.basename(nc_file), hour_offset, checked_epoch_ms, checked_utc_str)
+            st.caption(f"Raw HRRR forecast ({fc_label}), not an SFCOA analysis: no surface-observation "
+                       "correction, so expect differences from the analysis hours.")
+            with st.spinner(f"Rendering {param_sel} ({wfo_sel})..."):
+                png_bytes = render_map_png(nc_file, param_sel, wfo_sel, show_cwa)
+            show_map_fit_to_screen(png_bytes)
+            memory_readout()
+            return
+
         nc_file, offset_note, checked_epoch_ms, checked_utc_str = download_sfcoa(hour_offset)
         render_green_status_banner(os.path.basename(nc_file), hour_offset, checked_epoch_ms, checked_utc_str)
         if offset_note:
