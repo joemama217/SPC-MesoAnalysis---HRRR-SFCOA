@@ -11,3 +11,4 @@ shapely
 pyproj
 metpy
 requests
+eccodes
