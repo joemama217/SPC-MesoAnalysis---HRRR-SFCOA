@@ -1416,7 +1416,18 @@ _spc_set('300mb Wind Speed (kt)', div_linewidth=0.9, div_smoothing=6)   # 6 grid
 _spc_set('Sfc Vorticity / Sfc - 3km MLCAPE', vort_linewidth=0.7,
          cape3_linewidths=[1.0] * len(PARAMETERS.get('Sfc Vorticity / Sfc - 3km MLCAPE', {}).get('cape3_levels', [])))
 _spc_set('Moisture Convergence & Mixing Ratio', mconv_linewidth=0.9)
+# Nov 29: SPC colors (navy convergence, green mixing ratio from 10 g/kg, goldenrod barbs), SPC units, smoother
+_spc_set('Moisture Convergence & Mixing Ratio',
+         title='Surface Moisture Convergence (10^-4 g/kg/s), Mixing Ratio (g/kg) & 10m Wind',
+         mconv_color='#144e8c', mconv_linewidth=1.1, mconv_levels=list(range(5, 105, 5)),
+         mr_contour_levels=list(range(10, 32, 2)), mr_contour_color='#048a04',
+         barb_color=SPC_BARB,
+         mconv_input_sigma_pts=5.0,            # ~15 km on wind and moisture before the derivative
+         smooth_sigma_km=12.0,                 # final smoothing, WFO views
+         smooth_sigma_km_conus=24.0)           # final smoothing, Full CONUS
 _spc_set('Mixing Ratio / Theta', theta_linewidth=0.7)
+# Nov 29: smoothing like the Theta-E map (raw 3-km theta over terrain is unreadable)
+_spc_set('Mixing Ratio / Theta', smooth_sigma_km=12.0, smooth_sigma_km_conus=36.0)
 for _n in ('Surface-Based CAPE & CIN', '100mb Mixed-Layer CAPE & CIN'):
     _spc_set(_n, cape_linewidths=[0.6 if v < 1000 else 1.1 for v in PARAMETERS[_n]['cape_levels']])
 _spc_set('Mid-Level Lapse Rate (700-500mb)', linewidths=1.0)   # same as low-level lapse rates
@@ -2226,9 +2237,14 @@ def get_parameter_data(ds_main, param_key):
         v_ms = ds_main['vwin_10m'].values * units('m/s')
         mixing_ratio = mpcalc.mixing_ratio_from_relative_humidity(sp, t2m, mpcalc.relative_humidity_from_dewpoint(t2m, d2m)).to('g/kg')
         dx, dy = mpcalc.lat_lon_grid_deltas(ds_main.longitude.values, ds_main.latitude.values)
-        mfc = -mpcalc.divergence(u_ms * mixing_ratio, v_ms * mixing_ratio, dx=dx, dy=dy) * 1e5
-        mfc_smoothed = ndimage.gaussian_filter(mfc.magnitude, sigma=8)
-        return (mixing_ratio.magnitude, mfc_smoothed), (ds_main['uwin_10m'].values * 1.94384, ds_main['vwin_10m'].values * 1.94384), None
+        # Smooth wind and moisture first (~15 km) so the derivative isn't taken on 3-km grid noise,
+        # then express in SPC's units: 10^-4 g/kg/s (the old 10^-5 scale made every value 10x larger)
+        s_in = cfg.get('mconv_input_sigma_pts', 5.0)
+        q_s = _smooth(mixing_ratio.magnitude, s_in) * units('g/kg')
+        u_s = _smooth(ds_main['uwin_10m'].values, s_in) * units('m/s')
+        v_s = _smooth(ds_main['vwin_10m'].values, s_in) * units('m/s')
+        mfc = -mpcalc.divergence(u_s * q_s, v_s * q_s, dx=dx, dy=dy).to('g/kg/s').magnitude * 1e4
+        return (mixing_ratio.magnitude, mfc), (ds_main['uwin_10m'].values * 1.94384, ds_main['vwin_10m'].values * 1.94384), None
 
     elif cfg.get('plot_type') == 'shear':
         scale = cfg.get('scale', 1.94384)
@@ -2696,8 +2712,9 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS'):
     # without transform=ccrs.PlateCarree(), preventing Cartopy curvilinear wrap lines!
     if cfg['plot_type'] == 'composite':
         theta, mixing_ratio = data
-        mr_sub = _crop(mixing_ratio)[::skip_fill, ::skip_fill]
-        th_sub = _crop(theta)[::skip_fill, ::skip_fill]
+        sig = _sigma_pts(cfg, wfo)
+        mr_sub = _smooth(_crop(mixing_ratio), sig)[::skip_fill, ::skip_fill]
+        th_sub = _smooth(_crop(theta), sig)[::skip_fill, ::skip_fill]
         if cfg.get('mr_hatch'):
             _hatched_bands(ax, x_sub, y_sub, mr_sub, cfg['mr_levels'], cfg['mr_colors'], zorder=1.5)
             _band_legend(fig, ax, cfg['mr_levels'], cfg['mr_colors'], 'Mixing Ratio (g/kg)')
@@ -2787,11 +2804,13 @@ def _draw_map_png(file_path, parameter, wfo='Full CONUS'):
                                 colors=cfg['mr_colors'], alpha=0.6, zorder=1.5)
             fig.colorbar(cf_mr, ax=ax, orientation='horizontal', pad=0.04, shrink=0.72, label='Mixing Ratio (g/kg)')
         if cfg.get('mr_contour_levels') is not None:
+            mr_c = cfg.get('mr_contour_color', 'black')
             cs_mrl = ax.contour(x_sub, y_sub, _smooth(_crop(mr), 1.5)[::skip_fill, ::skip_fill], levels=cfg['mr_contour_levels'],
-                                colors='black', linewidths=0.7, zorder=1.8)
-            ax.clabel(cs_mrl, inline=True, fmt='%d', fontsize=CONTOUR_LABEL_SIZE, colors='black')
+                                colors=mr_c, linewidths=0.7, zorder=1.8)
+            ax.clabel(cs_mrl, inline=True, fmt='%d', fontsize=CONTOUR_LABEL_SIZE, colors=mr_c)
         mc_c = cfg.get('mconv_color', 'darkblue')
-        cs_mc = ax.contour(x_sub, y_sub, _crop(mconv)[::skip_fill, ::skip_fill], levels=cfg['mconv_levels'],
+        mconv_s = _smooth(_crop(mconv), _sigma_pts(cfg, wfo))
+        cs_mc = ax.contour(x_sub, y_sub, mconv_s[::skip_fill, ::skip_fill], levels=cfg['mconv_levels'],
                            colors=mc_c, linewidths=cfg.get('mconv_linewidth', 1.5), zorder=2)
         ax.clabel(cs_mc, inline=True, fmt='%d', fontsize=CONTOUR_LABEL_SIZE, colors=mc_c)
         u_c, v_c = _crop(u_val), _crop(v_val)
