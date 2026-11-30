@@ -726,13 +726,54 @@ def forecast_file_if_ready(hour_offset):
     return ready, label, path
 
 
+class _DiskLock:
+    """Lock held on a file on disk. Unlike an in-memory lock it is shared by every copy of this code,
+    including the old copy still running for a while after Streamlit hot-reloads a new app.py.
+    [STREAMLIT-LIMIT] mostly needed because of in-place hot reloads; harmless elsewhere."""
+
+    def __init__(self, name):
+        self.path = f".{name}.lock"
+        self.f = None
+
+    def __enter__(self):
+        self.f = open(self.path, 'a')
+        try:
+            import fcntl
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        except ImportError:      # Windows (local runs): the in-memory lock is enough there
+            pass
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            import fcntl
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        except ImportError:
+            pass
+        self.f.close()
+
+
+def _remove_stale_parts(max_age_s=1800):
+    """Temp files left behind when the app restarted mid-build."""
+    for fp in glob.glob("hrrrfc*.part"):
+        try:
+            if time.time() - os.path.getmtime(fp) > max_age_s:
+                os.remove(fp)
+        except OSError:
+            pass
+
+
 def download_hrrr_forecast(hour_offset):
     """(local_path, label). Returns at once if the file exists; otherwise builds it, but only one
     build runs at a time across the whole app (several at once crashed the app: memory + GRIB reader)."""
     ready, label, _ = forecast_file_if_ready(hour_offset)
     if ready:
         return ready, label
-    with _shared_state()['fc_build_lock']:
+    with _shared_state()['fc_build_lock'], _DiskLock('hrrr_build'):
+        ready, label, _ = forecast_file_if_ready(hour_offset)   # another builder may have just finished it
+        if ready:
+            return ready, label
+        _remove_stale_parts()
         return _build_hrrr_forecast(hour_offset)
 
 
@@ -782,7 +823,7 @@ def _build_hrrr_forecast(hour_offset):
             return local_path, label
         t0 = time.perf_counter()
         session = _nomads_session()
-        tmp_path = local_path + '.part'
+        tmp_path = f"{local_path}.{os.getpid()}.{threading.get_ident()}.part"   # unique: builds never share a temp file
         sfc_r = _ranges_for(sfc_idx, list(HRRR_SFC_FIELDS.values()), sfc_url)
         prs_want = [f"{g}:{lev} mb" for lev in HRRR_PRS_LEVELS for g in HRRR_PRS_FIELDS.values()]
         prs_r = _ranges_for(prs_idx, prs_want, prs_url)
@@ -926,7 +967,7 @@ def build_fc_eff_file(local_path):
         t0 = time.perf_counter()
         with xr.open_dataset(local_path, engine='h5netcdf', cache=False) as dsr:
             eff = _in_strips(_fc_eff_strip, dsr, 'isobaric')
-        tmp = eff_path + '.part'
+        tmp = f"{eff_path}.{os.getpid()}.{threading.get_ident()}.part"
         try:
             with h5netcdf.File(tmp, 'w') as f:
                 f.dimensions = {'y': eff[0].shape[0], 'x': eff[0].shape[1]}
