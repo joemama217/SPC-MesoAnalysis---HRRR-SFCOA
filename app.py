@@ -130,7 +130,9 @@ def _shared_state():
     return {'lock': threading.Lock(), 'file_locks': {}, 'prefetched': set(),
             'compute_lock': threading.Lock(),
             'render_slots': threading.BoundedSemaphore(MAX_CONCURRENT_RENDERS),
-            'user_renders': 0}
+            'user_renders': 0,
+            'fc_build_lock': threading.Lock(),   # one HRRR forecast build at a time, app-wide
+            'grib_lock': threading.Lock()}       # one GRIB decode at a time (downloads stay parallel)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -626,6 +628,11 @@ def _rotate_to_earth(u, v, lons, lov, latin1):
 
 
 def _decode_grib(msg, want_latlon=False):
+    with _shared_state()['grib_lock']:
+        return _decode_grib_unlocked(msg, want_latlon)
+
+
+def _decode_grib_unlocked(msg, want_latlon=False):
     import eccodes   # imported here so the rest of the app still runs if it is missing
     gid = eccodes.codes_new_from_message(msg)
     try:
@@ -707,7 +714,54 @@ def _h5_put2d(f, name, arr):
     v.attrs['coordinates'] = 'latitude longitude valid_time'
 
 
+def forecast_file_if_ready(hour_offset):
+    """(path if already built else None, label, expected path); quick, never builds anything."""
+    found = find_hrrr_run(hour_offset)
+    if found is None:
+        return None, None, None
+    valid, run, fhr = found[:3]
+    path, _ = _fc_paths(valid, run, fhr)
+    label = f"HRRR {run:%H}Z run, F{fhr:02d}"
+    ready = path if (os.path.exists(path) and os.path.getsize(path) > 0) else None
+    return ready, label, path
+
+
 def download_hrrr_forecast(hour_offset):
+    """(local_path, label). Returns at once if the file exists; otherwise builds it, but only one
+    build runs at a time across the whole app (several at once crashed the app: memory + GRIB reader)."""
+    ready, label, _ = forecast_file_if_ready(hour_offset)
+    if ready:
+        return ready, label
+    with _shared_state()['fc_build_lock']:
+        return _build_hrrr_forecast(hour_offset)
+
+
+def request_forecast_build(hour_offset):
+    """Ask a background thread to build this forecast hour (no-op if one is already on it)."""
+    state = _shared_state()
+    key = (hour_offset, _analysis_time())
+    with state['lock']:
+        reqs = state.setdefault('fc_requests', {})
+        th = reqs.get(key)
+        if th is not None and th.is_alive():
+            return key
+        state.setdefault('fc_errors', {}).pop(key, None)
+
+        def _w():
+            try:
+                download_hrrr_forecast(hour_offset)
+            except Exception as e:
+                with state['lock']:
+                    state['fc_errors'][key] = str(e)
+                print(f"[hrrr] requested build {hour_offset:+d}h failed: {e}", flush=True)
+
+        th = threading.Thread(target=_w, daemon=True, name='prefetch-hrrr-request')
+        reqs[key] = th
+        th.start()
+    return key
+
+
+def _build_hrrr_forecast(hour_offset):
     """(local_path, label). Builds the forecast NetCDF once per valid time / run / forecast hour:
     only the needed GRIB fields, merged into as few requests as possible and decoded in parallel,
     written one at a time (low memory), plus the inexpensive derived fields. The effective-layer
@@ -4688,9 +4742,29 @@ def _render_dashboard():
     try:
         if hour_offset > 0:
             _, _, checked_epoch_ms, checked_utc_str = download_sfcoa(0)
-            with st.spinner(f"Getting the HRRR forecast for {hour_offset:+d}h (usually already built; if not, about a minute)..."):
-                nc_file, fc_label = download_hrrr_forecast(hour_offset)
             start_forecast_prebuild()
+            nc_file, fc_label, fc_path = forecast_file_if_ready(hour_offset)
+            if nc_file is None:
+                if fc_path is None:
+                    st.warning(f"No HRRR forecast found yet for {hour_offset:+d}h (checked the last 4 runs).")
+                    return
+                # The build runs in a background thread. This loop touches Streamlit every second, so moving
+                # the slider ends it right away instead of piling up builds (that crashed the app).
+                key = request_forecast_build(hour_offset)
+                ph, t0 = st.empty(), time.time()
+                while nc_file is None:
+                    err = _shared_state().get('fc_errors', {}).get(key)
+                    if err:
+                        ph.error(f"Could not build the HRRR forecast for {hour_offset:+d}h: {err}")
+                        return
+                    if time.time() - t0 > 600:
+                        ph.warning("The HRRR forecast is still building after 10 minutes. Try again shortly.")
+                        return
+                    ph.info(f"Building the HRRR forecast for {hour_offset:+d}h ({fc_label}): {int(time.time() - t0)} s. "
+                            "Forecast hours build one at a time, so this can take a minute or two.")
+                    time.sleep(1.0)
+                    nc_file, fc_label, _ = forecast_file_if_ready(hour_offset)
+                ph.empty()
             render_green_status_banner(os.path.basename(nc_file), hour_offset, checked_epoch_ms, checked_utc_str)
             st.caption(f"Raw HRRR forecast ({fc_label}), not an SFCOA analysis: no surface-observation "
                        "correction, so expect differences from the analysis hours.")
